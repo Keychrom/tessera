@@ -3,21 +3,58 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="$ROOT_DIR/build"
-mkdir -p "$BUILD_DIR"
+GEN_DIR="$BUILD_DIR/protocols"
+mkdir -p "$BUILD_DIR" "$GEN_DIR"
 
-if ! pkg-config --exists wayland-server; then
-    echo "error: missing pkg-config package: wayland-server (install 'wayland' on Arch Linux)" >&2
+PKGS=(wayland-server wayland-client wayland-egl egl glesv2 xkbcommon wayland-protocols)
+for pkg in "${PKGS[@]}"; do
+    if ! pkg-config --exists "$pkg"; then
+        echo "error: missing pkg-config package: $pkg" >&2
+        echo "Arch Linux: sudo pacman -S --needed base-devel clang pkgconf wayland wayland-protocols libdrm mesa libxkbcommon foot" >&2
+        exit 1
+    fi
+done
+
+for tool in clang wayland-scanner ar; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "error: required tool '$tool' not found in PATH" >&2
+        exit 1
+    fi
+done
+
+XML_ROOT="$(pkg-config --variable=pkgdatadir wayland-protocols)"
+XDG_XML="$XML_ROOT/stable/xdg-shell/xdg-shell.xml"
+DECO_XML="$XML_ROOT/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml"
+if [[ ! -f "$XDG_XML" || ! -f "$DECO_XML" ]]; then
+    echo "error: protocol XML not found under $XML_ROOT (install wayland-protocols)" >&2
     exit 1
 fi
 
-CFLAGS=(-O2 -Wall -Wextra -fPIC $(pkg-config --cflags wayland-server))
-LIBS=($(pkg-config --libs wayland-server))
+echo "[1/3] Generating protocol code..."
+wayland-scanner server-header "$XDG_XML"  "$GEN_DIR/xdg-shell-server-protocol.h"
+wayland-scanner private-code  "$XDG_XML"  "$GEN_DIR/xdg-shell-protocol.c"
+wayland-scanner client-header "$XDG_XML"  "$GEN_DIR/xdg-shell-client-protocol.h"
 
-echo "[1/2] Compiling C shim..."
-clang -c "${CFLAGS[@]}" "$ROOT_DIR/c_shim/server_shim.c" -o "$BUILD_DIR/server_shim.o"
-ar rcs "$BUILD_DIR/libshim.a" "$BUILD_DIR/server_shim.o"
+wayland-scanner server-header "$DECO_XML" "$GEN_DIR/xdg-decoration-server-protocol.h"
+wayland-scanner private-code  "$DECO_XML" "$GEN_DIR/xdg-decoration-protocol.c"
 
-echo "[2/2] Building tessera (Odin)..."
+echo "[2/3] Compiling C shim..."
+CFLAGS=(-O2 -Wall -Wextra -Wno-unused-parameter -fPIC -I"$ROOT_DIR/c_shim" -I"$GEN_DIR" $(pkg-config --cflags "${PKGS[@]}"))
+OBJS=()
+for src in server_shim.c xdg_shim.c nested_shim.c; do
+    obj="$BUILD_DIR/${src%.c}.o"
+    clang "${CFLAGS[@]}" -c "$ROOT_DIR/c_shim/$src" -o "$obj"
+    OBJS+=("$obj")
+done
+for gen in xdg-shell-protocol.c xdg-decoration-protocol.c; do
+    obj="$BUILD_DIR/${gen%.c}.o"
+    clang "${CFLAGS[@]}" -c "$GEN_DIR/$gen" -o "$obj"
+    OBJS+=("$obj")
+done
+ar rcs "$BUILD_DIR/libshim.a" "${OBJS[@]}"
+
+echo "[3/3] Building tessera (Odin)..."
+LIBS=($(pkg-config --libs "${PKGS[@]}"))
 odin build "$ROOT_DIR/src" -out:"$BUILD_DIR/tessera" -debug \
     -extra-linker-flags:"-L$BUILD_DIR ${LIBS[*]}"
 

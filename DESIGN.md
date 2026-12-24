@@ -1,4 +1,6 @@
-# Waylandコンポジター 設計書（公開版 v0.3）
+# Waylandコンポジター 設計書（公開版 v0.4）
+
+> **進捗メモ（v0.4）**: M0（最小 global 公開）と M1（nested バックエンド＋GLES3 SHM 合成＋`xdg-shell` による `foot` のタイル表示・キー/フォーカス操作・クリーン終了）を完了した。M1 の具体的な実装構成と仕様判断は §9 に追記した。
 
 wlroots / Smithay を使わず、プロトコルの意味論・合成描画・ウィンドウ管理・独自の空間表現を自前で実装するタイリングコンポジターの設計書。
 本書は Git 管理用の正本（Markdown）であり、レビューは diff で差分を読めるよう短い文・段落で書く。
@@ -323,3 +325,51 @@ sudo pacman -S --needed foot weston swaybg fuzzel fcitx5 fcitx5-im waybar
 - [Wayland XML 配布元](https://gitlab.freedesktop.org/wayland/wayland-protocols) / [wlr-protocols](https://gitlab.freedesktop.org/wlroots/wlr-protocols): 同梱 XML のライセンス（MIT）と更新元。
 - [Weston](https://gitlab.freedesktop.org/mesa/weston) (MIT) / TinyWL (wlroots リポジトリ内, MIT): プロトコル解釈をコードで確かめる際の参考。仕様理解の補助にとどめる。
 - [LieraOS/odin-compositor](https://github.com/LieraOS/odin-compositor) / [niri](https://github.com/niri-wm/niri)（ともに GPL-3.0）: 空間表現やバネ設計の**構想のみ**参考。コード・翻訳の流用はしない。
+
+---
+
+## 9. M1 実装の設計記録（nested・SHM・xdg-shell）
+
+### 9.1 ソース構成と責務分担
+
+- `c_shim/server_shim.c`: 子 `wl_display` の生成、内蔵 `wl_shm`（`wl_display_init_shm`）、`wl_compositor` v4 / `wl_region` / `wl_surface`、`wl_output` v3、`wl_seat` v7（keyboard / pointer、xkb キーマップの memfd 配布）、SHM ピクセルコピー（`ts_surface_copy_shm_pixels`）、`wl_event_loop` のシグナルハンドラ、外部 fd／タイマーの登録。互換性のため `wl_subcompositor`（v1）と `wl_data_device_manager`（v3）の最小スタブも公開する。
+- `c_shim/xdg_shim.c`: `wayland-scanner` で生成した `xdg-shell` / `xdg-decoration` のプロトコル定義を用いて、`xdg_wm_base` v5（`ping`／`pong`、5秒無応答で当該クライアントのみ切断）、`xdg_positioner`、`xdg_surface`（configure シリアルと `ack_configure` 管理）、`xdg_toplevel`、`zxdg_toplevel_decoration_v1`（`client-side` 指定）を実装する。判断（タイル矩形の計算・フォーカス先の決定）はすべて Odin 側にコールバックで委譲する。
+- `c_shim/nested_shim.c`: 親 Wayland サーバーへ `libwayland-client` で接続し、親 `xdg_toplevel` の初期 configure を受け取ってから `wl_egl_window` と EGL／GLES3 コンテキストを作成する。親 `wl_seat`（keyboard / pointer）を監視して `xkbcommon` で keysym・UTF-8・修飾キー状態を計算し、Odin のコールバックへ渡す。
+- `src/shim/server.odin`: C シムへ渡すコールバック構造体と外部関数の Odin バインディング。
+- `src/render/renderer.odin`: `vendor:egl` と `vendor:OpenGL` を使う GLES3 レンダラ。GLSL ES 3.00 の単色矩形／テクスチャ blit シェーダー、サーフェス ID ごとのテクスチャマップ、premultiplied アルファブレンディングを持つ。
+- `src/wm/layout.odin` / `src/wm/wm_state.odin` / `src/anim/spring.odin`: GL・Wayland ライブラリに依存しない純粋 Odin モジュール。マスター／スタックとモノクルの矩形計算、ウィンドウのマッピング状態・フォーカス巡回・キーバインド解決（`resolve_alt_binding`）、スプリング積分を実装し、`odin test` で検証する。
+
+### 9.2 `xdg_toplevel` の状態機械と configure 方針
+
+トップレベル窓は次の状態遷移で管理する。
+
+1. `wl_surface` 作成後、`xdg_surface` と `xdg_toplevel` が作られると `on_surface_created`／`on_toplevel_created` が Odin に届き、状態は `Configuring` になる。
+2. Odin は現在の出力サイズとタイルレイアウトから初期矩形を計算して `ts_xdg_send_toplevel_configure` を呼ぶ。状態配列には `TILED_LEFT` / `TILED_RIGHT` / `TILED_TOP` / `TILED_BOTTOM` と（フォーカス時のみ）`ACTIVATED` を含め、**`MAXIMIZED` は含めない**。`MAXIMIZED` を付けると一部のクライアントがサイズ指定を厳密な最大化扱いし、タイル寸法を無視するためである。
+3. クライアントが `ack_configure(serial)` を送ると `last_acked_serial` が更新される。ack 前のバッファ commit は即座に `wl_buffer.release` を返して保留し、クライアントを切り離さない。
+4. ack 済みの configure シリアルに対応するバッファが commit された時点で `Mapped` に遷移し、テクスチャへアップロードして画面に描く。
+5. レイアウト変更時は、クライアントが現在表示しているバッファサイズとタイル矩形が異なる場合にのみ configure を送り、重複する未 ack configure の嵐を防ぐ。
+
+`xdg-decoration` は `client-side` を返すため、`foot` などのクライアントが自分でタイトルバーや閉じるボタンを描く。tessera 本体は枠線（フォーカス時は水色、非フォーカス時は暗いグレー）だけを描画する。
+
+### 9.3 SHM バッファの寿命とサーフェスへのアップロード
+
+M1 では `wl_drm` / `zwp_linux_dmabuf_v1` を公開しない。これにより Mesa のような GPU クライアントでも dmabuf 経路を選ばず、SHM 経路にフォールバックする。
+
+- クライアントが SHM バッファを commit したら、`wl_shm_buffer_begin_access` で排他制御を行い、`wl_shm_buffer_get_data` / `get_stride` からサーバー側の確保バッファへ行単位でコピーする（`buffer_scale` が 1 より大きい場合はダウンサンプリング）。
+- コピーが終わり次第 `wl_buffer_send_release` をクライアントに返し、`end_access` する。クライアントはサーバー側がテクスチャへアップロードするのを待たずに次のフレームへ進める。
+- サーバー側のバッファを GL テクスチャへアップロードし、窓矩形へ拡大縮小して描画する。M1 の再描画タイマーは 8ms 間隔で回し、dirty フラグ（`needs_redraw` または `needs_upload`）があるときだけ描画する。
+
+### 9.4 メインループと親 Wayland イベント統合の注意点（検証で得た知見）
+
+実装検証（WSLg / Mesa llvmpipe 上）で、次の2点が重要であると分かった。
+
+1. **サーバー側は `wl_event_loop_dispatch` を直接回す**: 同一プロセス内で親ディスプレイ接続（Mesa EGL を含む）を共有するため、`wl_display_run` の内部ロックを常時保持しない形でイベントループを回し、シグナル（SIGINT / SIGTERM）受信時や終了要求時は 0〜1ms タイマーで wakeup させて確実にループを抜ける。終了時は残存クライアントを `wl_display_destroy_clients` で切断してから `wl_display_destroy` し、ソケットとロックファイルを残さない。
+2. **親 `wl_display` の読み取りは `prepare_read` 経由で行う**: Mesa EGL の内部スレッドが `wl_display_prepare_read` を使うことがあるため、親 fd の読み込みは `wl_display_read_events` の直呼びではなく、`wl_display_prepare_read` → 非ブロック `poll` →（読めれば）`wl_display_read_events`＋`wl_display_dispatch_pending`、（別スレッドが読み取り中またはデータなしなら）`wl_display_cancel_read`＋`dispatch_pending` という手順で行う。これで `pthread_cond_wait` のデッドロックやスレッド間競合を回避できる。
+
+また、`wl_seat` のクライアント側リソース（`seat_client`）をリスト管理する際は、各要素の `wl_list` を `wl_list_init` で初期化してから `wl_list_insert` する（リスト全体のスプライス用関数 `wl_list_insert_list` を使わない）。キーボードの `enter` / `leave` / `key` / `modifiers` イベントは必ず、そのキーボードを持つクライアントのサーフェスに対してのみ送る（他クライアントの `wl_surface` ハンドルを渡すと libwayland-server が「compositor bug」として切断する）。
+
+### 9.5 M1 の検証方法と残課題
+
+- 単体テスト: `odin test src/wm`（配置・フォーカス・キーバインド）と `odin test src/anim`（スプリング）が全件通過する。
+- 統合検証: `--self-test --spawn-foot` で `foot` を2枚起動し、両方が `ack_configure` → マッピング → タイル配置されること、キー送信でエラー（`compositor bug` 等）が出ないこと、Alt+J のフォーカス移動、Alt+M の `Master_Stack` ↔ `Monocle` 切替、Alt+Q の `xdg_toplevel.close` による1枚クローズ、その後の終了でソケット・子プロセスが残らないことを確認する。
+- 残課題: SHM のみの取り込み（dmabuf 未対応）、`xdg_popup`・サブサーフェスの画面合成未実装、クリップボード／プライマリセレクション未実装（`wl_data_device` はスタブ）、クライアントサイドカーソルのみ（ポインタ位置にサーバーカーソルは未描画）。これらは M2〜M4 で解消する。

@@ -3,7 +3,7 @@ package shim
 import "core:c"
 
 Surface_Created_Proc :: #type proc "c" (user: rawptr, surface_id: u64)
-Surface_Committed_Proc :: #type proc "c" (user: rawptr, surface_id: u64, width: i32, height: i32)
+Surface_Committed_Proc :: #type proc "c" (user: rawptr, surface_id: u64, width: i32, height: i32, has_buffer: i32)
 Surface_Destroyed_Proc :: #type proc "c" (user: rawptr, surface_id: u64)
 
 Surface_Hooks :: struct {
@@ -12,14 +12,97 @@ Surface_Hooks :: struct {
     on_surface_destroyed: Surface_Destroyed_Proc,
 }
 
-// Linked from build/libshim.a (see build.sh and -extra-linker-flags "-Lbuild").
+XDG_Toplevel_Created_Proc :: #type proc "c" (user: rawptr, surface_id: u64)
+XDG_Toplevel_Destroyed_Proc :: #type proc "c" (user: rawptr, surface_id: u64)
+XDG_Toplevel_Configured_Proc :: #type proc "c" (user: rawptr, surface_id: u64, serial: u32, w: i32, h: i32)
+XDG_Toplevel_Ack_Proc :: #type proc "c" (user: rawptr, surface_id: u64, serial: u32)
+XDG_Toplevel_Close_Proc :: #type proc "c" (user: rawptr, surface_id: u64)
+XDG_Toplevel_Text_Proc :: #type proc "c" (user: rawptr, surface_id: u64, text: cstring)
+XDG_Toplevel_Resize_Edge_Proc :: #type proc "c" (user: rawptr, surface_id: u64, edges: u32)
+XDG_Popup_Created_Proc :: #type proc "c" (user: rawptr, surface_id: u64, parent_id: u64, x: i32, y: i32, w: i32, h: i32)
+XDG_Popup_Destroyed_Proc :: #type proc "c" (user: rawptr, surface_id: u64)
+
+XDG_Hooks :: struct {
+    on_toplevel_created:      XDG_Toplevel_Created_Proc,
+    on_toplevel_destroyed:    XDG_Toplevel_Destroyed_Proc,
+    on_toplevel_configured:   XDG_Toplevel_Configured_Proc,
+    on_toplevel_ack:          XDG_Toplevel_Ack_Proc,
+    on_toplevel_close:        XDG_Toplevel_Close_Proc,
+    on_toplevel_title:        XDG_Toplevel_Text_Proc,
+    on_toplevel_app_id:       XDG_Toplevel_Text_Proc,
+    on_toplevel_resize_edge:  XDG_Toplevel_Resize_Edge_Proc,
+    on_popup_created:         XDG_Popup_Created_Proc,
+    on_popup_destroyed:       XDG_Popup_Destroyed_Proc,
+}
+
+Nested_On_Resize_Proc :: #type proc "c" (user: rawptr, w: i32, h: i32)
+Nested_On_Close_Proc :: #type proc "c" (user: rawptr)
+Nested_On_Key_Proc :: #type proc "c" (user: rawptr, key: u32, state: u32, time_ms: u32, keysym: u32, utf8_text: cstring)
+Nested_On_Mods_Proc :: #type proc "c" (user: rawptr, depressed: u32, latched: u32, locked: u32, group: u32, alt_down: u32, ctrl_down: u32)
+Nested_On_Ptr_Motion_Proc :: #type proc "c" (user: rawptr, x: i32, y: i32, time_ms: u32)
+Nested_On_Ptr_Button_Proc :: #type proc "c" (user: rawptr, button: u32, state: u32, time_ms: u32)
+Nested_On_Ptr_Axis_Proc :: #type proc "c" (user: rawptr, axis: u32, value120: i32, time_ms: u32)
+Nested_On_Frame_Done_Proc :: #type proc "c" (user: rawptr)
+
+Nested_Hooks :: struct {
+    on_resize:          Nested_On_Resize_Proc,
+    on_close:           Nested_On_Close_Proc,
+    on_key:             Nested_On_Key_Proc,
+    on_modifiers:       Nested_On_Mods_Proc,
+    on_pointer_motion:  Nested_On_Ptr_Motion_Proc,
+    on_pointer_button:  Nested_On_Ptr_Button_Proc,
+    on_pointer_axis:    Nested_On_Ptr_Axis_Proc,
+    on_frame_done:      Nested_On_Frame_Done_Proc,
+}
+
+WL_EVENT_READABLE :: 0x01
+WL_EVENT_WRITABLE :: 0x02
+
 foreign import shim_lib "system:libshim.a"
 
 foreign shim_lib {
     ts_server_create :: proc(socket_name: cstring, out_socket: [^]u8, out_cap: c.size_t) -> rawptr ---
     ts_server_set_hooks :: proc(s: rawptr, hooks: ^Surface_Hooks, user: rawptr) ---
-    ts_server_get_fd :: proc(s: rawptr) -> c.int ---
-    ts_server_run :: proc(s: rawptr) ---
+    ts_server_set_xdg_hooks :: proc(s: rawptr, hooks: ^XDG_Hooks, user: rawptr) ---
+    ts_server_next_serial :: proc(s: rawptr) -> u32 ---
+    ts_server_get_event_loop_fd :: proc(s: rawptr) -> c.int ---
+    ts_server_run_loop :: proc(s: rawptr) ---
     ts_server_stop :: proc(s: rawptr) ---
+    ts_server_flush_clients :: proc(s: rawptr) ---
     ts_server_destroy :: proc(s: rawptr) ---
+    ts_server_add_external_fd :: proc(s: rawptr, fd: c.int, mask: u32, cb: proc "c" (fd: c.int, mask: u32, data: rawptr) -> c.int, data: rawptr) ---
+    ts_server_add_timer :: proc(s: rawptr, interval_ms: u32, cb: proc "c" (data: rawptr) -> c.int, data: rawptr) ---
+
+    ts_surface_copy_shm_pixels :: proc(s: rawptr, surface_id: u64, out_pixels: [^]u32, out_cap: c.size_t, out_w: ^i32, out_h: ^i32, out_format: ^u32) -> c.int ---
+    ts_surface_finish_frame :: proc(s: rawptr, surface_id: u64) ---
+
+    ts_keyboard_set_focus :: proc(s: rawptr, surface_id: u64) ---
+    ts_keyboard_clear_focus :: proc(s: rawptr) ---
+    ts_keyboard_send_key :: proc(s: rawptr, key: u32, state: u32, time_ms: u32) ---
+    ts_keyboard_send_modifiers :: proc(s: rawptr, depressed: u32, latched: u32, locked: u32, group: u32) ---
+    ts_pointer_send_motion :: proc(s: rawptr, surface_id: u64, x: i32, y: i32, time_ms: u32) ---
+    ts_pointer_send_button :: proc(s: rawptr, button: u32, state: u32, time_ms: u32) ---
+    ts_pointer_send_frame :: proc(s: rawptr) ---
+
+    ts_xdg_send_toplevel_configure :: proc(s: rawptr, surface_id: u64, w: i32, h: i32, activated: bool) -> c.int ---
+    ts_xdg_send_toplevel_close :: proc(s: rawptr, surface_id: u64) ---
+    ts_xdg_send_popup_configure :: proc(s: rawptr, surface_id: u64, x: i32, y: i32, w: i32, h: i32) -> c.int ---
+    ts_xdg_tick_pings :: proc(s: rawptr, now_ms: u64) ---
+
+    ts_nested_create :: proc(w: c.int, h: c.int, title: cstring) -> rawptr ---
+    ts_nested_init_egl :: proc(n: rawptr) -> c.int ---
+    ts_nested_make_current :: proc(n: rawptr) ---
+    ts_nested_swap_buffers :: proc(n: rawptr) ---
+    ts_nested_attach_hooks :: proc(n: rawptr, hooks: ^Nested_Hooks, user: rawptr, server_ptr: rawptr) ---
+    ts_nested_get_fd :: proc(n: rawptr) -> c.int ---
+    ts_nested_on_event_loop_fd :: proc(fd: c.int, mask: u32, data: rawptr) -> c.int ---
+    ts_nested_flush_requests :: proc(n: rawptr) ---
+    ts_nested_request_redraw :: proc(n: rawptr) ---
+    ts_nested_is_closed :: proc(n: rawptr) -> bool ---
+    ts_nested_start_loop_integrations :: proc(n: rawptr, server_ptr: rawptr, redraw_cb: proc "c" (user: rawptr) -> c.int, user: rawptr) -> c.int ---
+    ts_spawn_client :: proc(server_socket_name: cstring, command: cstring, argv: [^]cstring) -> c.int ---
+    ts_nested_destroy :: proc(n: rawptr) ---
+
+    ts_positioner_compute :: proc(size_wh: [^]i32, anchor_xywh: [^]i32, anchor: u32, gravity: u32, adj: u32, offset_x: i32, offset_y: i32, parent_w: i32, parent_h: i32, out_x: ^i32, out_y: ^i32, out_w: ^i32, out_h: ^i32) -> c.int ---
 }
+

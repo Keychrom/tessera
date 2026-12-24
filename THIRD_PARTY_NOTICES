@@ -2,22 +2,27 @@ tessera uses or links against the following third-party libraries and standards.
 Each library remains under its own license; no source code from GPL-licensed
 compositors (such as LieraOS/odin-compositor or niri) is copied or translated.
 
-1. libwayland-server (Wayland)
+1. libwayland-server and libwayland-client (Wayland)
    License: MIT
    Copyright (c) 2008-2011 Kristian Høgsberg, and other contributors.
 
-2. wayland-protocols / wlr-protocols XML files (when added in later milestones)
+2. libwayland-egl (Wayland EGL platform)
    License: MIT
-   Copyright holders and full license notices are preserved in the XML file
-   headers under protocols/ and in the upstream repositories:
-   - https://gitlab.freedesktop.org/wayland/wayland-protocols
-   - https://gitlab.freedesktop.org/wlroots/wlr-protocols
+   Part of the Wayland project (https://gitlab.freedesktop.org/wayland/wayland).
 
-3. C system libraries linked dynamically at runtime
-   - libdrm (MIT)
-   - Mesa (libgbm, EGL, OpenGL ES) (MIT)
-   - libinput (MIT)
-   - libxkbcommon (MIT / X11)
-   - libseat (MIT)
+3. wayland-protocols XML files (xdg-shell, xdg-decoration-unstable-v1, etc.)
+   Used at build time via wayland-scanner to generate C headers and protocol code.
+   License: MIT
+   Copyright holders and full license notices are in the upstream XML file headers:
+   - https://gitlab.freedesktop.org/wayland/wayland-protocols
+   (If any XML files are vendored into a protocols/ directory in the future, the
+   copyright notices in those headers will be preserved.)
+
+4. C system libraries linked dynamically at runtime
+   - Mesa (libEGL, libGLESv2, OpenGL ES / GLSL headers) (MIT)
+   - libxkbcommon (MIT / X11-style permissive license)
+   - libdrm (MIT, planned for TTY/DRM backend)
+   - libinput (MIT, planned for TTY input)
+   - libseat (MIT, planned for TTY seat/session management)
    These libraries are used as external system dependencies and are not
    statically bundled into the tessera source tree.
