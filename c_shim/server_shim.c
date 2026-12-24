@@ -208,6 +208,13 @@ static void surface_handle_commit(struct wl_client *client, struct wl_resource *
         return;
     }
 
+    /* Layer-shell initial commit gate: send first configure before accepting a buffer. */
+    if (ts_layer_on_surface_commit(sc)) {
+        ts_flush_frame_callbacks(sc);
+        ts_server_flush_clients(sc->server);
+        return;
+    }
+
     if (ts_xdg_on_surface_commit(sc)) {
         surface_release_pending(sc);
         sc->has_buffer = 0;
@@ -271,9 +278,11 @@ static void surface_on_destroy(struct wl_listener *l, void *data) {
     uint64_t sid = sc->id;
 
     ts_xdg_on_surface_destroyed(sc);
+    ts_layer_shell_on_surface_destroyed(sc);
 
     if (srv->kb_focus_id == sid) {
         srv->kb_focus_id = 0;
+        ts_data_device_on_keyboard_focus(srv, NULL);
     }
     if (srv->ptr_focus_id == sid) {
         srv->ptr_focus_id = 0;
@@ -390,73 +399,7 @@ static const struct wl_subcompositor_interface subcomp_impl = {
     .get_subsurface = subcomp_get_subsurface,
 };
 
-/* ---------------- wl_data_device_manager (minimal stub for clipboard-less clients like foot) ---------------- */
-
-static void data_offer_noop_accept(struct wl_client *c, struct wl_resource *r, uint32_t serial, const char *mime) {
-    (void)c; (void)r; (void)serial; (void)mime;
-}
-static void data_offer_receive(struct wl_client *c, struct wl_resource *r, const char *mime, int32_t fd) {
-    (void)c; (void)r; (void)mime;
-    if (fd >= 0) close(fd);
-}
-static void data_offer_destroy(struct wl_client *c, struct wl_resource *r) { (void)c; wl_resource_destroy(r); }
-static void data_offer_finish(struct wl_client *c, struct wl_resource *r) { (void)c; (void)r; }
-static void data_offer_set_actions(struct wl_client *c, struct wl_resource *r, uint32_t a, uint32_t pref) {
-    (void)c; (void)r; (void)a; (void)pref;
-}
-static const struct wl_data_offer_interface data_offer_impl __attribute__((unused)) = {
-    .accept = data_offer_noop_accept,
-    .receive = data_offer_receive,
-    .destroy = data_offer_destroy,
-    .finish = data_offer_finish,
-    .set_actions = data_offer_set_actions,
-};
-
-static void data_source_offer(struct wl_client *c, struct wl_resource *r, const char *mime) { (void)c; (void)r; (void)mime; }
-static void data_source_destroy(struct wl_client *c, struct wl_resource *r) { (void)c; wl_resource_destroy(r); }
-static void data_source_set_actions(struct wl_client *c, struct wl_resource *r, uint32_t a) { (void)c; (void)r; (void)a; }
-static const struct wl_data_source_interface data_source_impl = {
-    .offer = data_source_offer,
-    .destroy = data_source_destroy,
-    .set_actions = data_source_set_actions,
-};
-
-static void data_device_start_drag(struct wl_client *c, struct wl_resource *r, struct wl_resource *src,
-                                   struct wl_resource *orig, struct wl_resource *icon, uint32_t serial) {
-    (void)c; (void)r; (void)src; (void)orig; (void)icon; (void)serial;
-}
-static void data_device_set_selection(struct wl_client *c, struct wl_resource *r, struct wl_resource *src, uint32_t serial) {
-    (void)c; (void)r; (void)src; (void)serial;
-}
-static void data_device_release(struct wl_client *c, struct wl_resource *r) { (void)c; wl_resource_destroy(r); }
-static const struct wl_data_device_interface data_device_impl = {
-    .start_drag = data_device_start_drag,
-    .set_selection = data_device_set_selection,
-    .release = data_device_release,
-};
-
-static void ddm_create_data_source(struct wl_client *client, struct wl_resource *r, uint32_t id) {
-    (void)r;
-    struct wl_resource *ds = wl_resource_create(client, &wl_data_source_interface, 3, id);
-    if (ds) wl_resource_set_implementation(ds, &data_source_impl, NULL, NULL);
-}
-static void ddm_get_data_device(struct wl_client *client, struct wl_resource *r, uint32_t id, struct wl_resource *seat) {
-    (void)r; (void)seat;
-    uint32_t ver = wl_resource_get_version(r);
-    if (ver > 3) ver = 3;
-    struct wl_resource *dd = wl_resource_create(client, &wl_data_device_interface, ver, id);
-    if (dd) wl_resource_set_implementation(dd, &data_device_impl, NULL, NULL);
-}
-static const struct wl_data_device_manager_interface ddm_impl = {
-    .create_data_source = ddm_create_data_source,
-    .get_data_device = ddm_get_data_device,
-};
-static void ddm_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
-    (void)data;
-    uint32_t v = version < 3 ? version : 3;
-    struct wl_resource *r = wl_resource_create(client, &wl_data_device_manager_interface, v, id);
-    if (r) wl_resource_set_implementation(r, &ddm_impl, NULL, NULL);
-}
+/* wl_data_device_manager and primary-selection globals are implemented in data_shim.c */
 
 static void subcomp_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     (void)data;
@@ -736,6 +679,7 @@ void ts_keyboard_set_focus(ts_server *s, uint64_t surface_id) {
             }
         }
     }
+    ts_data_device_on_keyboard_focus(s, ts_server_find_surface(s, surface_id));
     ts_server_flush_clients(s);
 }
 
@@ -905,6 +849,19 @@ static int handle_signal(int signal_number, void *data) {
     return 0;
 }
 
+static void (*g_sighup_cb)(void *data) = NULL;
+static void *g_sighup_user = NULL;
+void ts_server_set_sighup_callback(ts_server *s, void (*cb)(void *data), void *data) {
+    (void)s;
+    g_sighup_cb = cb;
+    g_sighup_user = data;
+}
+static int handle_sighup(int signal_number, void *data) {
+    (void)signal_number; (void)data;
+    if (g_sighup_cb) g_sighup_cb(g_sighup_user);
+    return 0;
+}
+
 static int init_xkb_keymap(ts_server *s) {
     s->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     if (!s->xkb_ctx) return -1;
@@ -939,6 +896,8 @@ ts_server *ts_server_create(const char *socket_name, char *out_socket, size_t ou
     s->loop = wl_display_get_event_loop(display);
     wl_list_init(&s->surfaces);
     wl_list_init(&s->seat_clients);
+    wl_list_init(&s->data_devices);
+    wl_list_init(&s->data_sources);
 
     const char *sock = NULL;
     if (socket_name && socket_name[0]) {
@@ -966,15 +925,15 @@ ts_server *ts_server_create(const char *socket_name, char *out_socket, size_t ou
     s->g_output = wl_global_create(display, &wl_output_interface, TESSERA_OUTPUT_VERSION, s, output_bind);
     s->g_seat = wl_global_create(display, &wl_seat_interface, TESSERA_SEAT_VERSION, s, seat_bind);
     s->g_subcompositor = wl_global_create(display, &wl_subcompositor_interface, 1, s, subcomp_bind);
-    s->g_data_device_mgr = wl_global_create(display, &wl_data_device_manager_interface, 3, s, ddm_bind);
-    if (!s->g_compositor || !s->g_output || !s->g_seat || !s->g_subcompositor || !s->g_data_device_mgr) {
+    /* wl_data_device_manager and layer-shell / primary-selection globals are created by their shims */
+    if (!s->g_compositor || !s->g_output || !s->g_seat || !s->g_subcompositor) {
         wl_display_destroy(display);
         free(s);
         return NULL;
     }
     g_active_server = s;
 
-    if (ts_xdg_init(s) != 0) {
+    if (ts_xdg_init(s) != 0 || ts_data_device_init(s) != 0 || ts_layer_shell_init(s) != 0) {
         wl_display_destroy(display);
         free(s);
         return NULL;
@@ -982,7 +941,7 @@ ts_server *ts_server_create(const char *socket_name, char *out_socket, size_t ou
 
     wl_event_loop_add_signal(s->loop, SIGINT, handle_signal, s);
     wl_event_loop_add_signal(s->loop, SIGTERM, handle_signal, s);
-    wl_event_loop_add_signal(s->loop, SIGHUP, handle_signal, s);
+    wl_event_loop_add_signal(s->loop, SIGHUP, handle_sighup, s);
     (void)g_quit;
     return s;
 }

@@ -10,15 +10,19 @@ compositors (such as LieraOS/odin-compositor or niri) is copied or translated.
    License: MIT
    Part of the Wayland project (https://gitlab.freedesktop.org/wayland/wayland).
 
-3. wayland-protocols XML files (xdg-shell, xdg-decoration-unstable-v1, etc.)
+3. wayland-protocols XML files (xdg-shell, xdg-decoration-unstable-v1, primary-selection-unstable-v1, etc.)
    Used at build time via wayland-scanner to generate C headers and protocol code.
    License: MIT
    Copyright holders and full license notices are in the upstream XML file headers:
    - https://gitlab.freedesktop.org/wayland/wayland-protocols
-   (If any XML files are vendored into a protocols/ directory in the future, the
-   copyright notices in those headers will be preserved.)
 
-4. C system libraries linked dynamically at runtime
+4. wlr-protocols XML files (vendored in protocols/)
+   - protocols/wlr-layer-shell-unstable-v1.xml
+     License: MIT (license text is in the XML <copyright> element)
+     Copyright © 2017 Drew DeVault
+     Source: https://gitlab.freedesktop.org/wlroots/wlr-protocols
+
+5. C system libraries linked dynamically at runtime
    - Mesa (libEGL, libGLESv2, OpenGL ES / GLSL headers) (MIT)
    - libxkbcommon (MIT / X11-style permissive license)
    - libdrm (MIT, planned for TTY/DRM backend)

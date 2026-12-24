@@ -64,6 +64,7 @@ void ts_server_run_loop(ts_server *s);
 void ts_server_add_external_fd(ts_server *s, int fd, uint32_t mask, int (*cb)(int, uint32_t, void *), void *data);
 void ts_server_add_timer(ts_server *s, uint32_t interval_ms, int (*cb)(void *data), void *data);
 void ts_server_stop(ts_server *s);
+void ts_server_set_sighup_callback(ts_server *s, void (*cb)(void *data), void *data);
 void ts_server_destroy(ts_server *s);
 
 /* Integrate external fds (parent nested display) into the server event loop. */
@@ -103,6 +104,29 @@ int ts_xdg_send_toplevel_configure(ts_server *s, uint64_t surface_id, int32_t w,
 void ts_xdg_dismiss_popups(ts_server *s);
 void ts_xdg_send_toplevel_close(ts_server *s, uint64_t surface_id);
 int ts_xdg_send_popup_configure(ts_server *s, uint64_t surface_id, int32_t x, int32_t y, int32_t w, int32_t h);
+
+/* Layer-shell hooks (layer 0=background,1=bottom,2=top,3=overlay) */
+typedef struct ts_layer_hooks {
+    void (*on_layer_created)(void *user, uint64_t surface_id, uint32_t layer, const char *ns);
+    void (*on_layer_destroyed)(void *user, uint64_t surface_id);
+    /* state changed: anchor/size/exclusive/keyboard_interactivity updated */
+    void (*on_layer_state)(void *user, uint64_t surface_id, uint32_t width, uint32_t height,
+                           uint32_t anchor, int32_t exclusive_zone, uint32_t exclusive_edge,
+                           int32_t margin_l, int32_t margin_r, int32_t margin_t, int32_t margin_b,
+                           uint32_t kbd_interactive, uint32_t layer);
+    /* Odin must call ts_layer_send_configure inside this hook (or C falls back to requested size). */
+    void (*on_layer_need_configure)(void *user, uint64_t surface_id);
+} ts_layer_hooks;
+
+void ts_server_set_layer_hooks(ts_server *s, const ts_layer_hooks *hooks, void *user);
+int ts_layer_send_configure(ts_server *s, uint64_t surface_id, uint32_t w, uint32_t h);
+void ts_layer_set_layer(ts_server *s, uint64_t surface_id, uint32_t layer);
+
+/* Server-side selection event broadcast (fired when selection changes) */
+typedef struct ts_data_hooks {
+    void (*on_selection_changed)(void *user, int is_primary, int has_selection);
+} ts_data_hooks;
+void ts_server_set_data_hooks(ts_server *s, const ts_data_hooks *hooks, void *user);
 
 #ifdef __cplusplus
 }

@@ -48,6 +48,8 @@ int ts_nested_start_loop_integrations(ts_nested *n, void *server_ptr,
    Child gets WAYLAND_DISPLAY=<server_socket> and inherits XDG_RUNTIME_DIR and PATH.
    Returns child PID (>0) or -1 on failure. */
 int ts_spawn_client(const char *server_socket_name, const char *command, char *const argv[]);
+int ts_spawn_command(const char *server_socket_name, const char *command);
+int ts_nested_mod_active(ts_nested *n, int which);
 
 
 void ts_nested_destroy(ts_nested *n);

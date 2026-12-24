@@ -57,6 +57,18 @@ Nested_Hooks :: struct {
     on_frame_done:      Nested_On_Frame_Done_Proc,
 }
 
+Layer_Created_Proc :: #type proc "c" (user: rawptr, surface_id: u64, layer: u32, ns: cstring)
+Layer_Destroyed_Proc :: #type proc "c" (user: rawptr, surface_id: u64)
+Layer_State_Proc :: #type proc "c" (user: rawptr, surface_id: u64, w: u32, h: u32, anchor: u32, excl_zone: i32, excl_edge: u32, ml: i32, mr: i32, mt: i32, mb: i32, kbd_interactive: u32, layer: u32)
+Layer_Need_Configure_Proc :: #type proc "c" (user: rawptr, surface_id: u64)
+
+Layer_Hooks :: struct {
+    on_layer_created:         Layer_Created_Proc,
+    on_layer_destroyed:       Layer_Destroyed_Proc,
+    on_layer_state:           Layer_State_Proc,
+    on_layer_need_configure:  Layer_Need_Configure_Proc,
+}
+
 WL_EVENT_READABLE :: 0x01
 WL_EVENT_WRITABLE :: 0x02
 
@@ -93,6 +105,11 @@ foreign shim_lib {
     ts_xdg_send_popup_configure :: proc(s: rawptr, surface_id: u64, x: i32, y: i32, w: i32, h: i32) -> c.int ---
     ts_xdg_tick_pings :: proc(s: rawptr, now_ms: u64) ---
 
+    ts_server_set_layer_hooks :: proc(s: rawptr, hooks: ^Layer_Hooks, user: rawptr) ---
+    ts_layer_send_configure :: proc(s: rawptr, surface_id: u64, w: u32, h: u32) -> c.int ---
+    ts_layer_set_layer :: proc(s: rawptr, surface_id: u64, layer: u32) ---
+    ts_server_set_sighup_callback :: proc(s: rawptr, cb: proc "c" (data: rawptr), data: rawptr) ---
+
     ts_nested_create :: proc(w: c.int, h: c.int, title: cstring) -> rawptr ---
     ts_nested_init_egl :: proc(n: rawptr) -> c.int ---
     ts_nested_make_current :: proc(n: rawptr) ---
@@ -105,6 +122,8 @@ foreign shim_lib {
     ts_nested_is_closed :: proc(n: rawptr) -> bool ---
     ts_nested_start_loop_integrations :: proc(n: rawptr, server_ptr: rawptr, redraw_cb: proc "c" (user: rawptr) -> c.int, user: rawptr) -> c.int ---
     ts_spawn_client :: proc(server_socket_name: cstring, command: cstring, argv: [^]cstring) -> c.int ---
+    ts_spawn_command :: proc(server_socket_name: cstring, command: cstring) -> c.int ---
+    ts_nested_mod_active :: proc(n: rawptr, which: c.int) -> c.int ---
     ts_nested_destroy :: proc(n: rawptr) ---
 
     ts_positioner_compute :: proc(size_wh: [^]i32, anchor_xywh: [^]i32, anchor: u32, gravity: u32, adj: u32, offset_x: i32, offset_y: i32, parent_w: i32, parent_h: i32, out_x: ^i32, out_y: ^i32, out_w: ^i32, out_h: ^i32) -> c.int ---

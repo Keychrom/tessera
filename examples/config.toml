@@ -1,33 +1,31 @@
-# tessera 設定ファイル例（設計案。パーサーは M3 で実装予定）
-# 配置先: ~/.config/tessera/config.toml
+# tessera 設定ファイル例（M3a でライブリロード対応）
+# 配置先: ~/.config/tessera/config.toml（または --config <path> で指定）
+# 編集して保存するか `pkill -HUP tessera` を送ると、構文・値域エラー時は実行中の設定を維持したまま再読み込みされます。
 
 [general]
-# 隙間とマスター領域の幅比率
+# 隙間 (0..128) とマスター領域の幅比率 (0.15..0.85)
 gap = 8
-master_ratio = 0.55
-layout = "master_stack"   # "master_stack" | "monocle"（将来: "bsp", "grid"）
+master_ratio = 0.58
+layout = "master_stack"   # "master_stack" | "bsp" | "monocle"
 
 [animation]
 enabled = true
-# 減衰比 0.7〜0.9 あたりで位置とサイズの動きが揃う
-stiffness = 220.0
-damping = 26.0
+# 位置とサイズで別のバネ剛性・減衰を指定可能
+stiffness = 300.0         # pos_stiffness でも可 (10..2000)
+damping = 32.0            # pos_damping でも可 (1..200)
+size_stiffness = 170.0
+size_damping = 28.0
 
 [visual]
-# 独自性の演出は好みで切り替えられるようにする
-shaders_enabled = false
-blur_enabled = false
-spatial_camera_enabled = false
+border_width = 2          # 1..16
+focus_border_color = "#59b3ff"  # "#rrggbb"
 
 [modifier]
-# Mod キー（1=Shift, 4=Ctrl, 8=Alt, 64=Super のビットマスクではなく設定では名前で指定）
-key = "Super"
+# コンポジターの修飾キー: "Alt" または "Super"
+key = "Alt"
 
 [[bindings]]
-keys = "Super+Return"
+# ターミナル起動キー（"Mod+キー名": Return, q, Space, Enter など）
+keys = "Alt+Return"
 action = "spawn"
 value = "foot"
-
-[[bindings]]
-keys = "Super+q"
-action = "close_focused"

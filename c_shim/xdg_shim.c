@@ -578,9 +578,10 @@ int ts_xdg_on_surface_commit(ts_surface_ctx *sc) {
     if (!sc) return 1;
     if (!sc->xds) {
         if (sc->has_buffer && sc->role == 0) {
-            wl_resource_post_error(sc->wl_res, WL_SURFACE_ERROR_INVALID_SIZE, "buffer committed before setting xdg role");
+            wl_resource_post_error(sc->wl_res, WL_SURFACE_ERROR_INVALID_SIZE, "buffer committed before setting role");
             return 1;
         }
+        /* Layer-shell or cursor/other role: accept buffer (layer ack checked in main loop commit) */
         return 0;
     }
     struct ts_xdg_surface *xds = sc->xds;

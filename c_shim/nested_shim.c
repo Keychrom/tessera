@@ -47,7 +47,7 @@ typedef struct nested_impl {
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
     struct xkb_state *xkb_state;
-    uint32_t alt_mask, ctrl_mask, shift_mask;
+    uint32_t alt_mask, ctrl_mask, shift_mask, super_mask;
 
     int configured_width, configured_height;
     int current_width, current_height;
@@ -181,6 +181,7 @@ static void pkb_keymap(void *data, struct wl_keyboard *k, uint32_t format, int f
         ni->alt_mask = xkb_keymap_mod_get_index(km, "Mod1");
         ni->ctrl_mask = xkb_keymap_mod_get_index(km, "Control");
         ni->shift_mask = xkb_keymap_mod_get_index(km, "Shift");
+        ni->super_mask = xkb_keymap_mod_get_index(km, "Mod4");
     }
 }
 
@@ -228,6 +229,8 @@ static void pkb_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t
         uint32_t alt_b = (ni->alt_mask != XKB_MOD_INVALID) ? (xkb_state_mod_index_is_active(ni->xkb_state, ni->alt_mask, XKB_STATE_MODS_DEPRESSED) != 0) : 0;
         uint32_t ctrl_b = (ni->ctrl_mask != XKB_MOD_INVALID) ? (xkb_state_mod_index_is_active(ni->xkb_state, ni->ctrl_mask, XKB_STATE_MODS_DEPRESSED) != 0) : 0;
         uint32_t shift_b = (ni->shift_mask != XKB_MOD_INVALID) ? (xkb_state_mod_index_is_active(ni->xkb_state, ni->shift_mask, XKB_STATE_MODS_DEPRESSED) != 0) : 0;
+        uint32_t super_b = (ni->super_mask != XKB_MOD_INVALID) ? (xkb_state_mod_index_is_active(ni->xkb_state, ni->super_mask, XKB_STATE_MODS_DEPRESSED) != 0) : 0;
+        (void)super_b;
         ni->hooks.on_modifiers(ni->user, depressed, latched, locked, group, alt_b, ctrl_b, shift_b);
     }
 }
@@ -242,6 +245,8 @@ static void pkb_modifiers(void *data, struct wl_keyboard *k, uint32_t serial,
             uint32_t alt_b = (ni->alt_mask != XKB_MOD_INVALID) ? (xkb_state_mod_index_is_active(ni->xkb_state, ni->alt_mask, XKB_STATE_MODS_DEPRESSED) != 0) : 0;
             uint32_t ctrl_b = (ni->ctrl_mask != XKB_MOD_INVALID) ? (xkb_state_mod_index_is_active(ni->xkb_state, ni->ctrl_mask, XKB_STATE_MODS_DEPRESSED) != 0) : 0;
             uint32_t shift_b = (ni->shift_mask != XKB_MOD_INVALID) ? (xkb_state_mod_index_is_active(ni->xkb_state, ni->shift_mask, XKB_STATE_MODS_DEPRESSED) != 0) : 0;
+            uint32_t super_b = (ni->super_mask != XKB_MOD_INVALID) ? (xkb_state_mod_index_is_active(ni->xkb_state, ni->super_mask, XKB_STATE_MODS_DEPRESSED) != 0) : 0;
+            (void)super_b;
             ni->hooks.on_modifiers(ni->user, mods_dep, mods_lat, mods_lock, group, alt_b, ctrl_b, shift_b);
         }
     }
@@ -512,6 +517,21 @@ int ts_nested_start_loop_integrations(ts_nested *n, void *server_ptr,
     ts_server_add_timer(srv, 1000, loop_ping_timer_cb, li);
     ni->server = srv;
     return 0;
+}
+
+int ts_nested_mod_active(ts_nested *n, int which) {
+    if (!n || !n->internal) return 0;
+    nested_impl *ni = (nested_impl *)n->internal;
+    if (!ni->xkb_state) return 0;
+    uint32_t idx = (which == 1) ? ni->super_mask : ni->alt_mask;
+    if (idx == XKB_MOD_INVALID) return 0;
+    return xkb_state_mod_index_is_active(ni->xkb_state, idx, XKB_STATE_MODS_DEPRESSED) > 0 ? 1 : 0;
+}
+
+int ts_spawn_command(const char *server_socket_name, const char *command) {
+    if (!command || !command[0]) return -1;
+    char *argv[] = { (char *)"sh", (char *)"-c", (char *)command, NULL };
+    return ts_spawn_client(server_socket_name, "sh", argv);
 }
 
 int ts_spawn_client(const char *server_socket_name, const char *command, char *const argv[]) {

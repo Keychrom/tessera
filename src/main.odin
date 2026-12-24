@@ -11,12 +11,24 @@ import "shim"
 import "wm"
 import "anim"
 import "render"
+import "config"
 
 Window_Item :: struct {
     id:           u64,
     record:       wm.Window_Record,
     is_toplevel:  bool,
     is_popup:     bool,
+    is_layer:     bool,
+    layer_kind:   u32,
+    layer_anchor: u32,
+    layer_excl:   i32,
+    layer_excl_edge: u32,
+    layer_margin: [4]i32, // top, right, bottom, left
+    layer_req_w:  u32,
+    layer_req_h:  u32,
+    layer_kbd:    u32,
+    layer_x:      f32,
+    layer_y:      f32,
     popup_parent: u64,
     pop_x, pop_y: i32,   // relative to parent window origin
     pop_w, pop_h: i32,
@@ -63,6 +75,18 @@ App :: struct {
     springs_dirty: bool,
     // Per-surface staging buffer (64MB)
     pixel_buf:     []u32,
+
+    cfg:            config.Config,
+    cfg_path:       [256]u8,
+    cfg_path_n:     int,
+    cfg_mtime_ns:   i64,
+    // Layer-shell pre-ack configure sizes (parallel small table)
+    layer_cfg_w:    [64]i32,
+    layer_cfg_h:    [64]i32,
+    layer_cfg_ids:  [64]u64,
+    layer_cfg_n:    int,
+    super_down:     bool,
+    m3_test:        bool,
 }
 
 app: App
@@ -97,9 +121,27 @@ focus_window :: proc(id: u64) {
 
 // --- Pure layout bridge via container tree ---
 
+usable_screen_rect :: proc() -> wm.Rect {
+    base := wm.Rect{0, 0, f32(app.out_w), f32(app.out_h)}
+    pls: [64]wm.Layer_Placement
+    pn := 0
+    for i in 0..<app.win_count {
+        w := &app.windows[i]
+        if !w.is_layer || w.record.state != .Layer || !w.record.mapped || w.layer_excl <= 0 do continue
+        spec := wm.Layer_Spec{
+            layer = w.layer_kind, width = w.layer_req_w, height = w.layer_req_h,
+            anchor = w.layer_anchor, exclusive_zone = w.layer_excl,
+            exclusive_edge = w.layer_excl_edge, margin = w.layer_margin,
+        }
+        pls[pn] = wm.compute_layer_rect(spec, base, w.record.width, w.record.height)
+        pn += 1
+    }
+    return wm.apply_exclusive_zones(base, pls[:pn])
+}
+
 compute_tiled_rects :: proc(out_ids: []u64, out_rects: []wm.Rect) -> int {
     area := wm.Usable_Area{
-        rect = wm.Rect{0, 0, f32(app.out_w), f32(app.out_h)},
+        rect = usable_screen_rect(),
         master_ratio = app.master_ratio,
         gap = app.gap,
     }
@@ -138,11 +180,10 @@ set_spring_targets_for_all :: proc() {
         w.spring_h.target = rects[i].h
         if !w.spring_init {
             // Newly mapped windows start at their logical position (no fly-in from 0,0).
-            // Position springs are brisk; size springs gentler to keep text legible.
-            w.spring_x = anim.make_spring(rects[i].x, 300, 32)
-            w.spring_y = anim.make_spring(rects[i].y, 300, 32)
-            w.spring_w = anim.make_spring(rects[i].w, 170, 28)
-            w.spring_h = anim.make_spring(rects[i].h, 170, 28)
+            w.spring_x = anim.make_spring(rects[i].x, app.cfg.pos_stiffness, app.cfg.pos_damping)
+            w.spring_y = anim.make_spring(rects[i].y, app.cfg.pos_stiffness, app.cfg.pos_damping)
+            w.spring_w = anim.make_spring(rects[i].w, app.cfg.size_stiffness, app.cfg.size_damping)
+            w.spring_h = anim.make_spring(rects[i].h, app.cfg.size_stiffness, app.cfg.size_damping)
             w.spring_init = true
         }
 
@@ -172,10 +213,30 @@ apply_layout :: proc() {
 }
 
 step_springs :: proc(elapsed_s: f32) -> bool {
+    if !app.cfg.anim_enabled {
+        for i in 0..<app.win_count {
+            w := &app.windows[i]
+            if !w.spring_init do continue
+            w.spring_x.x = w.spring_x.target
+            w.spring_y.x = w.spring_y.target
+            w.spring_w.x = w.spring_w.target
+            w.spring_h.x = w.spring_h.target
+        }
+        app.springs_dirty = false
+        return false
+    }
     any_active := false
     for i in 0..<app.win_count {
         w := &app.windows[i]
         if !w.spring_init do continue
+        w.spring_x.stiffness = app.cfg.pos_stiffness
+        w.spring_x.damping = app.cfg.pos_damping
+        w.spring_y.stiffness = app.cfg.pos_stiffness
+        w.spring_y.damping = app.cfg.pos_damping
+        w.spring_w.stiffness = app.cfg.size_stiffness
+        w.spring_w.damping = app.cfg.size_damping
+        w.spring_h.stiffness = app.cfg.size_stiffness
+        w.spring_h.damping = app.cfg.size_damping
         // Position follows faster springs; size uses gentler springs to reduce text distortion
         anim.advance(&w.spring_x, elapsed_s)
         anim.advance(&w.spring_y, elapsed_s)
@@ -212,6 +273,20 @@ on_surface_committed :: proc "c" (user: rawptr, surface_id: u64, width: i32, hei
     if has_buffer != 0 && width > 0 && height > 0 {
         w.record.width = width
         w.record.height = height
+    }
+    if w.is_layer {
+        if has_buffer != 0 {
+            w.record.has_buffer = true
+            w.needs_upload = true
+            if w.record.state != .Layer || !w.record.mapped {
+                w.record.state = .Layer
+                w.record.mapped = true
+                fmt.printf("[tessera] layer mapped: id=%d layer=%d (%dx%d) anchor=%d\n", surface_id, w.layer_kind, width, height, w.layer_anchor)
+                apply_layout()
+            }
+        }
+        shim.ts_nested_request_redraw(app.nested)
+        return
     }
     if has_buffer != 0 {
         w.record.has_buffer = true
@@ -260,6 +335,101 @@ on_surface_destroyed :: proc "c" (user: rawptr, surface_id: u64) {
         shim.ts_nested_request_redraw(app.nested)
         fmt.printf("[tessera] surface removed: id=%d\n", surface_id)
     }
+}
+
+// --- Layer-shell hooks ---
+
+ensure_layer_item :: proc(id: u64) -> ^Window_Item {
+    w := find_item(id)
+    if w == nil && app.win_count < len(app.windows) {
+        it := &app.windows[app.win_count]
+        app.win_count += 1
+        it^ = Window_Item{}
+        it.id = id
+        it.record = wm.Window_Record{surface_id = id, state = .Layer}
+        w = it
+    }
+    return w
+}
+
+on_layer_created :: proc "c" (user: rawptr, surface_id: u64, layer: u32, ns: cstring) {
+    context = runtime.default_context()
+    w := ensure_layer_item(surface_id)
+    if w == nil do return
+    w.is_layer = true
+    w.is_toplevel = false
+    w.layer_kind = layer
+    fmt.printf("[tessera] layer created: id=%d layer=%d ns='%s'\n", surface_id, layer, ns)
+}
+
+on_layer_state :: proc "c" (user: rawptr, surface_id: u64, w: u32, h: u32, anchor: u32, excl_zone: i32, excl_edge: u32, ml: i32, mr: i32, mt: i32, mb: i32, kbd_interactive: u32, layer: u32) {
+    context = runtime.default_context()
+    it := ensure_layer_item(surface_id)
+    if it == nil do return
+    it.is_layer = true
+    it.is_toplevel = false
+    it.layer_kind = layer
+    it.layer_req_w = w
+    it.layer_req_h = h
+    it.layer_anchor = anchor
+    it.layer_excl = excl_zone
+    it.layer_excl_edge = excl_edge
+    it.layer_margin = {mt, mr, mb, ml}
+    it.layer_kbd = kbd_interactive
+    apply_layout()
+    update_layer_rect_only(it)
+    shim.ts_nested_request_redraw(app.nested)
+}
+
+update_layer_rect_only :: proc(w: ^Window_Item) {
+    if !w.is_layer do return
+    spec := wm.Layer_Spec{
+        layer = w.layer_kind, width = w.layer_req_w, height = w.layer_req_h,
+        anchor = w.layer_anchor, exclusive_zone = w.layer_excl,
+        exclusive_edge = w.layer_excl_edge, margin = w.layer_margin,
+    }
+    aw, ah := w.record.width, w.record.height
+    if aw <= 0 { aw = i32(w.layer_req_w); if aw <= 0 do aw = 1280 }
+    if ah <= 0 { ah = i32(w.layer_req_h); if ah <= 0 do ah = 32 }
+    pl := wm.compute_layer_rect(spec, wm.Rect{0, 0, f32(app.out_w), f32(app.out_h)}, aw, ah)
+    w.layer_x = pl.rect.x
+    w.layer_y = pl.rect.y
+}
+
+record_layer_cfg_size :: proc(id: u64, cw, ch: i32) {
+    for i in 0..<app.layer_cfg_n {
+        if app.layer_cfg_ids[i] == id {
+            app.layer_cfg_w[i] = cw
+            app.layer_cfg_h[i] = ch
+            return
+        }
+    }
+    if app.layer_cfg_n < len(app.layer_cfg_ids) {
+        i := app.layer_cfg_n
+        app.layer_cfg_ids[i] = id
+        app.layer_cfg_w[i] = cw
+        app.layer_cfg_h[i] = ch
+        app.layer_cfg_n += 1
+    }
+}
+
+on_layer_need_configure :: proc "c" (user: rawptr, surface_id: u64) {
+    context = runtime.default_context()
+    w := find_item(surface_id)
+    if w == nil || !w.is_layer do return
+    spec := wm.Layer_Spec{
+        width = w.layer_req_w, height = w.layer_req_h, anchor = w.layer_anchor,
+        margin = w.layer_margin,
+    }
+    cw, ch := wm.layer_configure_size(spec, app.out_w, app.out_h)
+    record_layer_cfg_size(surface_id, i32(cw), i32(ch))
+    shim.ts_layer_send_configure(app.server, surface_id, cw, ch)
+}
+
+on_layer_destroyed :: proc "c" (user: rawptr, surface_id: u64) {
+    context = runtime.default_context()
+    fmt.printf("[tessera] layer destroyed: id=%d\n", surface_id)
+    shim.ts_nested_request_redraw(app.nested)
 }
 
 // --- XDG hooks ---
@@ -363,10 +533,110 @@ on_popup_destroyed :: proc "c" (user: rawptr, surface_id: u64) {
 spawn_terminal :: proc() {
     if app.server == nil do return
     sock_c := cstring(&app.socket_name[0])
-    foot_bin := cstring("foot")
-    plain_argv := [2]cstring{foot_bin, nil}
-    pid := shim.ts_spawn_client(sock_c, foot_bin, &plain_argv[0])
-    fmt.printf("[tessera] spawned terminal pid=%d (pid>0 ok)\n", pid)
+    cmd_str := config.command_str(&app.cfg)
+    if cmd_str == "" do cmd_str = "foot"
+    cmd_c := strings.clone_to_cstring(cmd_str, context.temp_allocator)
+    pid := shim.ts_spawn_command(sock_c, cmd_c)
+    fmt.printf("[tessera] spawned command '%s' pid=%d (pid>0 ok)\n", cmd_str, pid)
+}
+
+layout_kind_from_cfg :: proc(style: config.Layout_Style) -> wm.Layout_Kind {
+    switch style {
+    case .BSP:      return .BSP
+    case .Monocle:  return .Monocle
+    case .Master_Stack: return .Master_Stack
+    }
+    return .Master_Stack
+}
+
+cfg_style_from_kind :: proc(kind: wm.Layout_Kind) -> config.Layout_Style {
+    switch kind {
+    case .BSP:          return .BSP
+    case .Monocle:      return .Monocle
+    case .Master_Stack: return .Master_Stack
+    }
+    return .Master_Stack
+}
+
+apply_cfg_to_app :: proc(c: config.Config) {
+    app.cfg = c
+    app.gap = c.gap
+    app.master_ratio = c.master_ratio
+    app.layout_kind = layout_kind_from_cfg(c.layout_style)
+    apply_layout()
+    shim.ts_nested_request_redraw(app.nested)
+}
+
+config_mtime_ns :: proc(path: string) -> i64 {
+    t, err := os.modification_time_by_path(path)
+    if err != nil do return 0
+    return time.to_unix_nanoseconds(t)
+}
+
+load_config_from_path :: proc(path: string, initial: bool) -> bool {
+    data, err := os.read_entire_file(path, context.temp_allocator)
+    if err != nil {
+        fmt.eprintf("[config] failed to read '%s'\n", path)
+        return false
+    }
+    perr: config.Parse_Error
+    parsed, ok := config.parse_text(string(data), &perr)
+    if !ok {
+        if perr.line > 0 {
+            fmt.eprintf("[config] keeping previous settings: %s line %d: %s\n", path, perr.line, perr.message)
+        } else {
+            fmt.eprintf("[config] keeping previous settings: %s: %s\n", path, perr.message)
+        }
+        return false
+    }
+    app.cfg_mtime_ns = config_mtime_ns(path)
+    apply_cfg_to_app(parsed)
+    for i in 0..<app.win_count {
+        w := &app.windows[i]
+        if !w.spring_init do continue
+        w.spring_x.stiffness = parsed.pos_stiffness
+        w.spring_x.damping = parsed.pos_damping
+        w.spring_w.stiffness = parsed.size_stiffness
+        w.spring_w.damping = parsed.size_damping
+    }
+    fmt.printf("[config] applied '%s' (gap=%.1f master_ratio=%.2f layout=%v border=%d spawn='%s')\n",
+        path, parsed.gap, parsed.master_ratio, app.layout_kind, parsed.border_width, config.command_str(&parsed))
+    return true
+}
+
+resolve_default_config_path :: proc() -> string {
+    alloc := context.temp_allocator
+    if xdg := os.get_env("XDG_CONFIG_HOME", alloc); xdg != "" {
+        p, _ := strings.concatenate({xdg, "/tessera/config.toml"}, alloc)
+        if os.exists(p) do return p
+    }
+    if home := os.get_env("HOME", alloc); home != "" {
+        p, _ := strings.concatenate({home, "/.config/tessera/config.toml"}, alloc)
+        if os.exists(p) do return p
+    }
+    if os.exists("/etc/xdg/tessera/config.toml") do return "/etc/xdg/tessera/config.toml"
+    return ""
+}
+
+reload_config_cb :: proc "c" (user: rawptr) {
+    context = runtime.default_context()
+    if app.cfg_path_n > 0 {
+        load_config_from_path(string(app.cfg_path[:app.cfg_path_n]), false)
+    }
+}
+
+config_watch_timer_cb :: proc "c" (user: rawptr) -> c.int {
+    context = runtime.default_context()
+    if app.cfg_path_n > 0 {
+        path := string(app.cfg_path[:app.cfg_path_n])
+        mt := config_mtime_ns(path)
+        if mt != 0 && mt != app.cfg_mtime_ns {
+            // Record this mtime regardless of outcome so broken saves are retried once per edit.
+            app.cfg_mtime_ns = mt
+            load_config_from_path(path, false)
+        }
+    }
+    return 0
 }
 
 nested_on_close :: proc "c" (user: rawptr) {
@@ -387,7 +657,7 @@ mapped_ids_ordered :: proc(out: []u64) -> int {
 }
 
 layout_usable_area :: proc() -> wm.Usable_Area {
-    return wm.Usable_Area{rect = wm.Rect{0, 0, f32(app.out_w), f32(app.out_h)}, master_ratio = app.master_ratio, gap = app.gap}
+    return wm.Usable_Area{rect = usable_screen_rect(), master_ratio = app.master_ratio, gap = app.gap}
 }
 
 compute_current_rects_for :: proc(out_ids: []u64, out_rects: []wm.Rect) -> int {
@@ -398,14 +668,19 @@ nested_on_key :: proc "c" (user: rawptr, key: u32, state: u32, time_ms: u32, key
     context = runtime.default_context()
     is_press := state == 1 // WL_KEYBOARD_KEY_STATE_PRESSED
 
-    action := wm.resolve_mode_binding(keysym, app.mode, app.alt_down, app.shift_down)
+    mod_down := app.alt_down || (app.cfg.mod_key == .Super && (app.super_down || shim.ts_nested_mod_active(app.nested, 1) != 0))
+    action := wm.resolve_mode_binding(keysym, app.mode, mod_down, app.shift_down)
+    // Custom spawn binding (e.g. Super+Return overridden or alternate key from [[bindings]])
+    if is_press && mod_down && app.cfg.has_spawn_bind && keysym == app.cfg.spawn_key {
+        action = .Spawn_Terminal
+    }
     if is_press && action != .None {
         handle_wm_action(action)
         return
     }
 
-    // In Move_Resize mode swallow plain unbound keys (except Alt chords) so typing doesn't leak
-    if app.mode == .Move_Resize && !app.alt_down {
+    // In Move_Resize mode swallow plain unbound keys (except Mod chords) so typing doesn't leak
+    if app.mode == .Move_Resize && !mod_down {
         return
     }
 
@@ -439,10 +714,12 @@ handle_wm_action :: proc(action: wm.Action_Kind) {
         shim.ts_nested_request_redraw(app.nested)
     case .Toggle_Monocle:
         app.layout_kind = app.layout_kind == .Monocle ? .Master_Stack : .Monocle
+        app.cfg.layout_style = cfg_style_from_kind(app.layout_kind)
         apply_layout()
         fmt.printf("[tessera] layout switched to %v\n", app.layout_kind)
     case .Toggle_BSP:
         app.layout_kind = app.layout_kind == .BSP ? .Master_Stack : .BSP
+        app.cfg.layout_style = cfg_style_from_kind(app.layout_kind)
         apply_layout()
         fmt.printf("[tessera] layout switched to %v\n", app.layout_kind)
     case .Enter_Move_Mode:
@@ -520,7 +797,8 @@ nested_on_mods :: proc "c" (user: rawptr, depressed: u32, latched: u32, locked: 
     context = runtime.default_context()
     app.alt_down = alt_down != 0
     app.shift_down = shift_down != 0
-    // Do not pass Alt to clients when a compositor binding consumes it (avoid client seeing orphan modifiers)
+    app.super_down = shim.ts_nested_mod_active(app.nested, 1) != 0
+    // Do not pass Mod to clients when a compositor binding consumes it
     if app.mode != .Move_Resize {
         shim.ts_keyboard_send_modifiers(app.server, depressed, latched, locked, group)
     }
@@ -528,6 +806,13 @@ nested_on_mods :: proc "c" (user: rawptr, depressed: u32, latched: u32, locked: 
 
 // Compute on-screen rectangle for any window (logical target position, non-spring)
 window_screen_rect :: proc(w: ^Window_Item) -> wm.Rect {
+    if w.is_layer {
+        update_layer_rect_only(w)
+        rw, rh := w.record.width, w.record.height
+        if rw <= 0 do rw = i32(w.layer_req_w)
+        if rh <= 0 do rh = i32(w.layer_req_h)
+        return wm.Rect{w.layer_x, w.layer_y, f32(rw), f32(rh)}
+    }
     if w.is_popup {
         parent := find_item(w.popup_parent)
         px, py: f32
@@ -556,7 +841,18 @@ ptr_hit_test :: proc(x, y: i32) -> u64 {
             return w.id
         }
     }
-    // 2) Tiled toplevels (focused last so monocle overlap resolves to focused)
+    // 2) Top/overlay layer surfaces above tiled windows
+    best_top_layer: u64 = 0
+    for i in 0..<app.win_count {
+        w := &app.windows[i]
+        if !w.is_layer || w.record.state != .Layer || !w.record.has_buffer || w.layer_kind < wm.LAYER_TOP do continue
+        r := window_screen_rect(w)
+        if f32(x) >= r.x && f32(x) <= r.x + r.w && f32(y) >= r.y && f32(y) <= r.y + r.h {
+            best_top_layer = w.id
+        }
+    }
+    if best_top_layer != 0 do return best_top_layer
+    // 3) Tiled toplevels (focused last so monocle overlap resolves to focused)
     best: u64 = 0
     for i in 0..<app.win_count {
         w := &app.windows[i]
@@ -567,7 +863,17 @@ ptr_hit_test :: proc(x, y: i32) -> u64 {
             best = w.id
         }
     }
-    return best
+    if best != 0 do return best
+    // 4) Background/bottom layer surfaces underneath
+    for i in 0..<app.win_count {
+        w := &app.windows[i]
+        if !w.is_layer || w.record.state != .Layer || !w.record.has_buffer do continue
+        r := window_screen_rect(w)
+        if f32(x) >= r.x && f32(x) <= r.x + r.w && f32(y) >= r.y && f32(y) <= r.y + r.h {
+            return w.id
+        }
+    }
+    return 0
 }
 
 nested_on_ptr_motion :: proc "c" (user: rawptr, x: i32, y: i32, time_ms: u32) {
@@ -656,6 +962,15 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
 
     render.begin_frame(r, app.out_w, app.out_h)
 
+    // 0) Background and bottom layers underneath tiled windows
+    for i in 0..<app.win_count {
+        w := &app.windows[i]
+        if !w.is_layer || w.record.state != .Layer || w.layer_kind >= wm.LAYER_TOP || !w.tex_uploaded || w.tex_id == 0 do continue
+        rc := window_screen_rect(w)
+        if rc.w < 1 || rc.h < 1 do continue
+        render.draw_rect_tex(r, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, 0.0, 1.0, 1.0, w.tex_id)
+    }
+
     // 1) Tiled toplevels: non-focused first, focused last (Monocle safe)
     for pass in 0..<2 {
         for k in 0..<app.win_count {
@@ -665,20 +980,29 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
             if (pass == 1) != focused do continue
 
             rc := window_screen_rect(w)
-            // Modes give distinct border colors (design: mode <-> border color)
-            br, bg, bb := f32(0.35), f32(0.70), f32(1.0) // normal focused: cyan
+            // Modes give distinct border colors
+            br, bg, bb := app.cfg.border_normal_r, app.cfg.border_normal_g, app.cfg.border_normal_b
             if app.mode == .Move_Resize {
                 br, bg, bb = 1.0, 0.62, 0.15 // move/resize mode: amber
             }
             if focused {
-                b := f32(2)
-                if app.mode == .Move_Resize do b = 3
+                b := f32(app.cfg.border_width)
+                if app.mode == .Move_Resize do b = f32(app.cfg.border_width + 1)
                 render.draw_rect(r, app.out_w, app.out_h, rc.x - b, rc.y - b, rc.w + 2*b, rc.h + 2*b, 1.0, true, br, bg, bb, 1.0, false, 0, 0, 1, 1)
             } else {
                 render.draw_rect(r, app.out_w, app.out_h, rc.x - 1, rc.y - 1, rc.w + 2, rc.h + 2, 1.0, true, 0.20, 0.22, 0.28, 1.0, false, 0, 0, 1, 1)
             }
             render.draw_rect_tex(r, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, 0.0, 1.0, 1.0, w.tex_id)
         }
+    }
+
+    // 1b) Top and overlay layer surfaces above tiled windows (below popups)
+    for i in 0..<app.win_count {
+        w := &app.windows[i]
+        if !w.is_layer || w.record.state != .Layer || w.layer_kind < wm.LAYER_TOP || !w.tex_uploaded || w.tex_id == 0 do continue
+        rc := window_screen_rect(w)
+        if rc.w < 1 || rc.h < 1 do continue
+        render.draw_rect_tex(r, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, 0.0, 1.0, 1.0, w.tex_id)
     }
 
     // 2) Popups drawn last on top of tiling windows (with a thin dark border)
@@ -776,10 +1100,20 @@ main :: proc() {
     socket_buf: [256]u8
     auto_foot := false
     initial_foot := false
+    cfg_arg := ""
+
+    app.cfg = config.default_config()
+    app.gap = app.cfg.gap
+    app.master_ratio = app.cfg.master_ratio
 
     args := os.args[1:]
     for i in 0..<len(args) {
-        if args[i] == "--socket" && i + 1 < len(args) {
+        if args[i] == "--config" && i + 1 < len(args) {
+            cfg_arg = args[i+1]
+        } else if args[i] == "--m3-test" {
+            app.m3_test = true
+            app.self_test = true
+        } else if args[i] == "--socket" && i + 1 < len(args) {
             socket_name_arg = strings.clone_to_cstring(args[i+1], context.temp_allocator)
         } else if args[i] == "--spawn-foot" {
             auto_foot = true
@@ -846,6 +1180,32 @@ main :: proc() {
         on_popup_repositioned   = on_popup_repositioned,
     }
     shim.ts_server_set_xdg_hooks(app.server, &xdg_hooks, nil)
+
+    layer_hooks := shim.Layer_Hooks{
+        on_layer_created        = on_layer_created,
+        on_layer_destroyed      = on_layer_destroyed,
+        on_layer_state          = on_layer_state,
+        on_layer_need_configure = on_layer_need_configure,
+    }
+    shim.ts_server_set_layer_hooks(app.server, &layer_hooks, nil)
+    shim.ts_server_set_sighup_callback(app.server, reload_config_cb, nil)
+
+    // Configuration file: explicit --config > $XDG_CONFIG_HOME/... > ~/.config/... > /etc/xdg/...
+    init_path := cfg_arg
+    if init_path == "" do init_path = resolve_default_config_path()
+    if init_path != "" {
+        p := strings.clone(init_path, context.temp_allocator)
+        n := len(p)
+        if n > len(app.cfg_path) - 1 do n = len(app.cfg_path) - 1
+        for k in 0..<n do app.cfg_path[k] = p[k]
+        app.cfg_path_n = n
+        load_config_from_path(string(app.cfg_path[:n]), true)
+        shim.ts_server_add_timer(app.server, 400, config_watch_timer_cb, nil)
+        fmt.printf("[config] watching '%s' for live reload (or SIGHUP)\n", string(app.cfg_path[:n]))
+    } else {
+        app.cfg = config.default_config()
+        apply_cfg_to_app(app.cfg)
+    }
 
     nested_hooks := shim.Nested_Hooks{
         on_resize         = nested_on_resize_cb,
@@ -926,7 +1286,7 @@ auto_spawn_once_cb :: proc "c" (user: rawptr) -> c.int {
 self_test_ticks: int
 self_test_popup_spawned: bool
 
-find_popup_client_path :: proc() -> string {
+find_test_binary :: proc(name: string) -> string {
     exe_path, err := os.get_executable_path(context.temp_allocator)
     if err != nil do return ""
     dir := exe_path
@@ -936,10 +1296,14 @@ find_popup_client_path :: proc() -> string {
             break
         }
     }
-    candidate, ok := strings.concatenate({dir, "/popup_client"}, context.temp_allocator)
+    candidate, ok := strings.concatenate({dir, "/", name}, context.temp_allocator)
     if ok != nil do return ""
     if os.exists(candidate) do return candidate
     return ""
+}
+
+find_popup_client_path :: proc() -> string {
+    return find_test_binary("popup_client")
 }
 
 press_alt_key :: proc(key: u32, keysym: u32) {
@@ -951,6 +1315,7 @@ press_alt_key :: proc(key: u32, keysym: u32) {
 
 self_test_timer_cb :: proc "c" (data: rawptr) -> c.int {
     context = runtime.default_context()
+    if app.m3_test do return m3_self_test_cb(data)
     self_test_ticks += 1
     step := self_test_ticks
     switch step {
@@ -1154,6 +1519,137 @@ self_test_timer_cb :: proc "c" (data: rawptr) -> c.int {
             app.self_test_failed = true
             shim.ts_server_stop(app.server)
         }
+        return 1
+    }
+    return 0
+}
+
+m3_ticks: int
+m3_reloaded_ok: bool
+
+m3_fail :: proc(msg: string) {
+    fmt.eprintf("[m3-test] FAIL: %s\n", msg)
+    app.self_test_failed = true
+    shim.ts_server_stop(app.server)
+}
+
+spawn_m3_helper :: proc(mode: string) {
+    bin := find_test_binary("m3_client")
+    if bin == "" {
+        fmt.eprintln("[m3-test] m3_client binary not found")
+        return
+    }
+    b_c := strings.clone_to_cstring(bin, context.temp_allocator)
+    m_c := strings.clone_to_cstring(mode, context.temp_allocator)
+    argv := [3]cstring{b_c, m_c, nil}
+    pid := shim.ts_spawn_client(cstring(&app.socket_name[0]), b_c, &argv[0])
+    fmt.printf("[m3-test] spawned m3_client %s pid=%d\n", mode, pid)
+}
+
+write_m3_cfg :: proc(text: string) {
+    if app.cfg_path_n == 0 do return
+    p := string(app.cfg_path[:app.cfg_path_n])
+    if os.write_entire_file(p, transmute([]u8)text) != nil {
+        fmt.eprintf("[m3-test] failed to write config %s\n", p)
+    }
+}
+
+run_clip_paste_child :: proc() {
+    if app.cfg_path_n == 0 do return
+    p, _ := strings.concatenate({string(app.cfg_path[:app.cfg_path_n]), ".paste.txt"}, context.temp_allocator)
+    bin := find_test_binary("m3_client")
+    b_c := strings.clone_to_cstring(bin, context.temp_allocator)
+    r_c := strings.clone_to_cstring(p, context.temp_allocator)
+    sh_c := cstring("sh")
+    script_c := strings.clone_to_cstring(`"$1" clip-paste > "$2" 2>&1; echo "EXIT:$?" >> "$2"`, context.temp_allocator)
+    argv7 := [7]cstring{sh_c, strings.clone_to_cstring("-c", context.temp_allocator), script_c, cstring("_"), b_c, r_c, nil}
+    shim.ts_spawn_client(cstring(&app.socket_name[0]), sh_c, &argv7[0])
+}
+
+m3_self_test_cb :: proc(data: rawptr) -> c.int {
+    context = runtime.default_context()
+    m3_ticks += 1
+    t := m3_ticks
+    switch t {
+    case 1: // t=3s: apply a good config with larger gap via file write -> live reload
+        fmt.printf("[m3-test] initial gap=%.1f border=%d\n", app.gap, app.cfg.border_width)
+        write_m3_cfg("[general]\ngap = 26\nmaster_ratio = 0.60\nlayout = \"master_stack\"\n[visual]\nborder_width = 4\n")
+        fmt.println("[m3-test] wrote good config (gap=26, border_width=4)")
+    case 2: // t=4.5s: verify live reload picked up gap=26 and border=4
+        fmt.printf("[m3-test] after live reload gap=%.1f border=%d\n", app.gap, app.cfg.border_width)
+        if app.gap != 26 || app.cfg.border_width != 4 {
+            m3_fail("live reload did not apply gap=26 / border_width=4")
+            return 1
+        }
+        m3_reloaded_ok = true
+        // Now write an invalid config (out-of-range gap) and ensure previous config stays
+        write_m3_cfg("[general]\ngap = 9999\n")
+        spawn_terminal() // 1st foot
+    case 3: // t=6s
+        spawn_terminal() // 2nd foot
+        // m3_client panel (top 36px, exclusive zone 40)
+        spawn_m3_helper("panel")
+    case 4: // t=7.5s
+        spawn_m3_helper("background")
+        // Verify invalid TOML did NOT overwrite gap=26
+        if app.gap != 26 {
+            m3_fail("invalid config overwrote live config")
+            return 1
+        }
+        fmt.printf("[m3-test] invalid config rejected, gap stayed %.1f\n", app.gap)
+    case 5: // t=9s: verify layer surfaces mapped and usable area shrunk by top panel
+        mapped_tops := 0
+        panel_h: i32 = 0
+        for i in 0..<app.win_count {
+            w := &app.windows[i]
+            if w.is_layer && w.record.state == .Layer && w.record.mapped && w.record.has_buffer {
+                mapped_tops += 1
+                r := window_screen_rect(w)
+                fmt.printf("[m3-test] layer item id=%d kind=%d rect=(%.1f,%.1f,%.1f,%.1f) tex=%dx%d\n", w.id, w.layer_kind, r.x, r.y, r.w, r.h, w.tex_w, w.tex_h)
+                if w.layer_kind == wm.LAYER_TOP do panel_h = i32(r.h)
+            }
+        }
+        u := usable_screen_rect()
+        fmt.printf("[m3-test] mapped layer surfaces=%d usable=(%.1f,%.1f,%.1f,%.1f)\n", mapped_tops, u.x, u.y, u.w, u.h)
+        if mapped_tops < 2 || u.y < 40 {
+            m3_fail("layer surfaces not mapped or exclusive zone not applied")
+            return 1
+        }
+        // Clipboard owner starts (separate output file)
+        if app.cfg_path_n > 0 {
+            p, _ := strings.concatenate({string(app.cfg_path[:app.cfg_path_n]), ".owner.txt"}, context.temp_allocator)
+            bin := find_test_binary("m3_client")
+            b_c := strings.clone_to_cstring(bin, context.temp_allocator)
+            r_c := strings.clone_to_cstring(p, context.temp_allocator)
+            sh_c := cstring("sh")
+            script_c := strings.clone_to_cstring(`"$1" clip-owner > "$2" 2>&1`, context.temp_allocator)
+            argv7 := [7]cstring{sh_c, strings.clone_to_cstring("-c", context.temp_allocator), script_c, cstring("_"), b_c, r_c, nil}
+            shim.ts_spawn_client(cstring(&app.socket_name[0]), sh_c, &argv7[0])
+        }
+    case 6: // t=10.5s: run paste test (result appended to m3-clip-result.txt)
+        run_clip_paste_child()
+        if dump_frame_path != "" {
+            save_frontbuffer_ppm(dump_frame_path)
+        }
+    case 8: // t=13.5s: verify clipboard data transferred via result file contents
+        if app.cfg_path_n > 0 {
+            p, _ := strings.concatenate({string(app.cfg_path[:app.cfg_path_n]), ".paste.txt"}, context.temp_allocator)
+            if data, err := os.read_entire_file(p, context.temp_allocator); err == nil {
+                txt := string(data)
+                fmt.printf("[m3-test] clip-paste output:\n%s\n", txt)
+                if !strings.contains(txt, "CLIP_PASTE_OK text=TESSERA_CLIP_OK_42") ||
+                   !strings.contains(txt, "PRIMARY_PASTE_OK text=TESSERA_CLIP_OK_42") ||
+                   !strings.contains(txt, "EXIT:0") {
+                    m3_fail("clipboard paste text/exit mismatch")
+                    return 1
+                }
+            } else {
+                m3_fail("clip-paste result file missing")
+                return 1
+            }
+        }
+        fmt.println("[self-test] PASS")
+        shim.ts_server_stop(app.server)
         return 1
     }
     return 0

@@ -47,6 +47,13 @@ typedef struct ts_surface_ctx {
     struct ts_surface_ctx *popup_parent;
     struct ts_xdg_surface *xds;
 
+    /* Layer-shell (role == 4) */
+    struct wl_resource *layer_res;      /* zwlr_layer_surface_v1 or NULL */
+    struct layer_state *layer_st;       /* opaque layer state owned by layer_res lifetime */
+    uint32_t layer_cfg_serial;
+    uint32_t layer_acked_serial;
+    int layer_cfg_sent;
+
     struct ts_server *server;
 } ts_surface_ctx;
 
@@ -66,8 +73,18 @@ struct ts_server {
     struct wl_global *g_seat;
     struct wl_global *g_subcompositor;
     struct wl_global *g_data_device_mgr;
+    struct wl_global *g_primary_selection_mgr;
+    struct wl_global *g_layer_shell;
     struct wl_global *g_xdg_wm_base;
     struct wl_global *g_xdg_decoration;
+
+    /* Clipboard & primary selection sources (owned by source wl_resource) */
+    struct ts_data_source *selection_source;       /* NULL = none */
+    struct ts_data_source *primary_source;         /* NULL = none */
+    struct wl_client *selection_client;            /* owner client of selection_source */
+    struct wl_client *primary_client;
+    struct wl_list data_devices;                   /* list of struct ts_device_entry */
+    struct wl_list data_sources;                   /* list of struct ts_data_source (link) */
 
     struct wl_resource *output_resource;
 
@@ -76,8 +93,12 @@ struct ts_server {
 
     ts_surface_hooks hooks;
     ts_xdg_hooks xdg_hooks;
+    ts_layer_hooks layer_hooks;
+    ts_data_hooks data_hooks;
     void *user;
     void *xdg_user;
+    void *layer_user;
+    void *data_user;
 
     uint64_t next_surface_id;
     uint64_t kb_focus_id;
@@ -102,5 +123,45 @@ void ts_xdg_on_surface_destroyed(ts_surface_ctx *sc);
 
 /* Ping/pong unresponsive client checks (5s timeout). */
 void ts_xdg_tick_pings(ts_server *s, uint64_t now_ms);
+
+/* Clipboard & primary-selection shims */
+struct ts_data_source {
+    struct wl_list mimes;       /* list of struct ts_mime_item */
+    struct wl_list link;        /* in ts_server.data_sources */
+    struct wl_resource *res;
+    struct wl_listener destroy_listener;
+    ts_server *server;
+    int is_primary;
+    int alive;                  /* 1 while source is alive */
+};
+
+struct ts_mime_item {
+    struct wl_list link;
+    char *str;
+};
+
+int ts_data_device_init(ts_server *s);
+void ts_data_device_on_keyboard_focus(ts_server *s, ts_surface_ctx *focused_sc);
+void ts_data_device_on_client_destroyed(ts_server *s, struct wl_client *client);
+
+/* Layer-shell shims */
+struct layer_state {
+    uint32_t layer;
+    uint32_t width, height;
+    uint32_t anchor;
+    int32_t exclusive_zone;
+    uint32_t exclusive_edge;
+    int32_t margin_top, margin_right, margin_bottom, margin_left;
+    uint32_t keyboard_interactivity;
+    uint32_t last_cfg_serial;
+    int configured;
+    int dirty;
+    char *namespace_str;
+};
+
+int ts_layer_shell_init(ts_server *s);
+void ts_layer_shell_on_surface_destroyed(ts_surface_ctx *sc);
+int ts_layer_on_surface_commit(ts_surface_ctx *sc);
+int ts_server_is_layer_surface(ts_server *s, uint64_t surface_id);
 
 #endif

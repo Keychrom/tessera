@@ -6,6 +6,7 @@ Surface_Map_State :: enum {
     Configuring,    /* initial or resize configure sent, waiting for ack + commit */
     Mapped,         /* at least one acked buffer committed; visible */
     Popup,          /* popup surface (tracked separately from tiling order) */
+    Layer,          /* layer-shell surface (outside tiling tree, mapped flag tracks visibility) */
 }
 
 Window_Record :: struct {
@@ -123,12 +124,12 @@ XKB_KEY_Q_upper    :: 0x0051
 XKB_KEY_R_upper    :: 0x0052
 
 // resolve_mode_binding maps key presses according to the modal state machine.
-// - alt_down: Alt modifier held. In Normal mode Alt+R enters Move_Resize mode.
+// - mod_down: configured compositor modifier (Alt or Super) held.
 // - shift_down: Shift modifier held (distinguishes resize from move in Move_Resize).
-resolve_mode_binding :: proc(keysym: u32, mode: Mode, alt_down: bool, shift_down: bool) -> Action_Kind {
+resolve_mode_binding :: proc(keysym: u32, mode: Mode, mod_down: bool, shift_down: bool) -> Action_Kind {
     switch mode {
     case .Normal:
-        if !alt_down do return .None
+        if !mod_down do return .None
         switch keysym {
         case XKB_KEY_RETURN:                       return .Spawn_Terminal
         case XKB_KEY_q, XKB_KEY_Q_upper:           return .Close_Focused
@@ -145,10 +146,10 @@ resolve_mode_binding :: proc(keysym: u32, mode: Mode, alt_down: bool, shift_down
         return .None
 
     case .Move_Resize:
-        // Modal mode: plain keys (and Alt-modified keys) drive move/resize; Esc/Alt+R/Enter exits.
+        // Modal mode: plain keys (and Mod-modified keys) drive move/resize; Esc/Mod+R/Enter exits.
         if keysym == XKB_KEY_ESCAPE do return .Exit_Move_Mode
         if keysym == XKB_KEY_RETURN do return .Exit_Move_Mode
-        if keysym == XKB_KEY_r || keysym == XKB_KEY_R_upper do return .Exit_Move_Mode
+        if mod_down && (keysym == XKB_KEY_r || keysym == XKB_KEY_R_upper) do return .Exit_Move_Mode
 
         if shift_down {
             switch keysym {

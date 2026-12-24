@@ -1,6 +1,6 @@
-# Waylandコンポジター 設計書（公開版 v0.5）
+# Waylandコンポジター 設計書（公開版 v0.6）
 
-> **進捗メモ（v0.5）**: M0（最小 global 公開）・M1（nested バックエンド＋GLES3 SHM 合成＋`xdg-shell` による `foot` のタイル表示・キー/フォーカス操作・クリーン終了）に加え、**M2（コンテナツリー・純粋配置関数・方向フォーカス・通常／移動モードの状態機械・バネ物理・`xdg_popup` 表示）**を完了した。M1 の記録は §9、M2 の設計判断と検証結果は §10 に記載する。
+> **進捗メモ（v0.6）**: M0（最小 global 公開）・M1（nested バックエンド＋GLES3 SHM 合成＋`xdg-shell`）・M2（コンテナツリー・モード状態機械・バネ物理・`xdg_popup`）に続き、**M3a（TOML 設定ファイルとライブリロード・`wlr-layer-shell` による背景／パネル配置・`wl_data_device` および `zwp_primary_selection` によるコピペ）**を完了した。M1 の記録は §9、M2 は §10、M3a の設計判断と検証結果は §11 に記載する。IME（text-input-v3 / input-method-v2）とサブサーフェス合成は M3b へ送る。
 
 wlroots / Smithay を使わず、プロトコルの意味論・合成描画・ウィンドウ管理・独自の空間表現を自前で実装するタイリングコンポジターの設計書。
 本書は Git 管理用の正本（Markdown）であり、レビューは diff で差分を読めるよう短い文・段落で書く。
@@ -426,4 +426,45 @@ M2 の複数窓検証（`foot` 3枚並列）で、以下 2 つの原因が組み
   4. `popup_client` を起動し、ポップアップがマップされて表示された状態でスクリーンショット（`--dump-popup`）を保存後、ポップアップ外クリックで `popup_done` が送られてポップアップが閉じ（`popup_client` は `POPUP_DONE` と `POPUP_CLIENT_EXIT 0` を出力）、状態が `.Popup` 以外へ戻ることを検証。
   5. 元の `foot` へフォーカスして `Alt+Q` を送り、マップ済みトップレベルが 2 枚・ツリーの葉が 2 枚に減ることを検証して終了する。
 - 描画の目視・ピクセル確認: `--dump-frame <ppm>`（指定した経過時間 `--dump-at-ms` またはポップアップ表示中のフレーム）で `glReadPixels` から PPM を保存できるようにし、`foot` 3窓のマスター／スタック分割と水色枠線、緑の親窓に重なるマゼンタのポップアップの位置・色が正しいことを画像とピクセル値の双方で確認した。
-- 残課題（M3 以降）: サブサーフェスの合成、クリップボード（`wl_data_device` 本実装）・プライマリセレクション、layer-shell（外部バー・壁紙）、IME（text-input-v3 / input-method-v2）、TOML 設定ファイルとライブリロード、dmabuf、サーバーサイドカーソル、TTY/DRM バックエンド。
+- 残課題（M3 以降、M2 時点）: サブサーフェスの合成、クリップボード（`wl_data_device` 本実装）・プライマリセレクション、layer-shell（外部バー・壁紙）、IME（text-input-v3 / input-method-v2）、TOML 設定ファイルとライブリロード、dmabuf、サーバーサイドカーソル、TTY/DRM バックエンド。→ **クリップボード・プライマリセレクション・layer-shell・TOML 設定は M3a で解消した（§11 参照）。**
+
+---
+
+## 11. M3a 実装の設計記録（TOML 設定・layer-shell・コピペ）
+
+### 11.1 スコープ分割（M3a / M3b）
+
+M3 を一度に実装すると検証対象が大きくなりすぎるため、次の2段階に分割した。
+
+- **M3a（本節）**: TOML 設定ファイルとライブリロード、`zwlr_layer_shell_v1`（外部バー・壁紙）、`wl_data_device`（クリップボード）と `zwp_primary_selection_device_manager_v1`（プライマリセレクション）。
+- **M3b（次段階）**: 日本語 IME（`text-input-v3` / `input-method-v2`、fcitx5 動作確認）と、サブサーフェスの再帰的な位置・合成順序計算（現在は受領バッファの即時 release のみで画面に描いていない）。
+
+### 11.2 TOML 設定とライブリロード（`src/config/config.odin`）
+
+- **純粋 Odin・値型モデル**: `Config` 構造体は固定長バッファ（`[128]u8` 等）のみでヒープ確保を持たないため、パース中の破損やロールバックで寿命管理が壊れない。構文は TOML の必要最小限のサブセット（`[table]`、`[[bindings]]`、文字列・数値・真偽値・コメント・`#rrggbb`）とし、各フィールドに値域検証を入れる（例: `gap` は `0..128`、`master_ratio` は `0.15..0.85`）。
+- **行番号付きエラーと全か無かの適用**: `parse_text` は失敗時に `Parse_Error{line, message}` を返す。呼び出し側は成功時のみ `apply_cfg_to_app` で `app.cfg`・`app.gap`・`app.master_ratio`・`app.layout_kind`・スプリングパラメータを差し替え、失敗時は実行中の設定を一切変更しない（タイリング再配置も走らせない）。
+- **`[[bindings]]` のブロック単位確定**: `keys` → `action` → `value` のどの順序で現れても、`action = "spawn"` が確定するまで `keys` と `value` を保留バッファに保持し、次のテーブルヘッダまたはファイル末尾でコミットする。これにより `action = "close_focused"` のような非 spawn バインディングが直前の spawn の `value` を上書きしない。
+- **ライブリロード経路**: 初回は `--config <path>` → `$XDG_CONFIG_HOME/tessera/config.toml` → `~/.config/tessera/config.toml` → `/etc/xdg/tessera/config.toml` の順に探索する。監視は `wl_event_loop_add_timer` の 400ms タイマーで `os.modification_time_by_path`（mtime ナノ秒）を比較する方式とし、inotify 依存を増やさない。また C シムの `SIGHUP` ハンドラはサーバー停止ではなく登録コールバック（`reload_config_cb`）を呼ぶ形に変更し、`pkill -HUP tessera` でも再読込できるようにした。
+- **設定が反映される項目**: `gap`、`master_ratio`、`layout`（`master_stack` / `bsp` / `monocle`）、`[animation]` の `enabled`・`stiffness`（`pos_stiffness` エイリアス可）・`damping`・`size_stiffness`・`size_damping`、`[visual]` の `border_width`・`focus_border_color`、`[modifier]` の `key`（`Alt` / `Super`、内部のキー判定 `resolve_mode_binding` は `mod_down` 引数に一般化）、`[[bindings]]` のターミナル起動（`ts_spawn_command` による `sh -c` 実行）。
+
+### 11.3 layer-shell（`c_shim/layer_shell.c` + `src/wm/layer_shell.odin`）
+
+- **プロトコルとスタック順**: `protocols/wlr-layer-shell-unstable-v1.xml`（MIT, Copyright © 2017 Drew DeVault）を同梱し、`build.sh` で server/client コードを生成する。`zwlr_layer_shell_v1` はバージョン 5 まで公開し、`background` / `bottom` / `top` / `overlay` の 4 レイヤーをサポートする。layer 窓は `Surface_Map_State.Layer` として記録し、**コンテナツリー（`wm.tree_insert`）には一切入れない**（タイル分割を乱さない）。
+- **純粋配置と排他ゾーン**: サイズ計算とアンカー位置決定は GL 非依存の `src/wm/layer_shell.odin`（`layer_configure_size` / `compute_layer_rect` / `apply_exclusive_zones`）に置く。両対向アンカー（例: left＋right）が指定され幅指定が 0 なら出力幅へ伸長し、margin と exclusive_zone を考慮して配置矩形を決める。`usable_screen_rect()` は全レイヤーの排他ゾーンを反映した利用可能矩形を返し、タイル配置はこの矩形内だけで計算する。
+- **初回 configure と ack のゲート**: layer-surface は初回 `wl_surface.commit` までクライアントがサイズを確定できないため、初回 commit でサーバーが `zwlr_layer_surface_v1.send_configure` を送り、`ack_configure` 後の commit まではバッファを release して frame callback を発火させる保留パス（`ts_layer_on_surface_commit`）へ流す。`xdg_shim.c` の role 検査も、xdg 以外の role（layer 等）は通すよう調整した。描画順は `background` / `bottom` がタイル群の下、`top` / `overlay` がタイル群の上・`xdg_popup` の下となる。ヒットテストも layer の画面上の位置を考慮する。
+
+### 11.4 クリップボードとプライマリセレクション（`c_shim/data_shim.c`）
+
+- **自前で状態機械を実装**: libwayland-server には `wl_data_device` の実装が含まれないため、グローバル `wl_data_device_manager`（v3）と `zwp_primary_selection_device_manager_v1`（v1）の両方を自前実装し、従来のダミースタブを撤去した。DnD（`start_drag`・`enter`・`drop`）は初期スコープ外で、`set_selection`（コピー）と `receive`（貼り付け）を実装する。
+- **選択の保持と通知**: サーバーはクリップボードとプライマリそれぞれについて現在の `ts_data_source` と所有者 `wl_client` を保持する。新しい `set_selection` で旧 source には `cancelled` を送り、**所有者以外の全既存デバイス**へ `data_offer`（新リソース id）→ `offer(mime)`（複数 MIME 列挙）→ `selection(offer)` の順にイベントを送る。所有者には `selection` を送らない（プロトコル仕様）。後からデバイスを作成したクライアントには現在の選択を replay する。
+- **offer と source の寿命**: `offer_ctx` は `source` への非所有ポインタと source 破棄リスナーを持ち、source が先に破棄されたら `receive` を安全に破棄する（fd をクローズして無視）。キーボードフォーカス移動時にフォーカス先サーフェスを持つクライアントへ現在の選択が見えるようフックを置く。
+- **重要な知見 — `send` イベントの fd クローズ責務**: libwayland-server の `wl_resource_post_event` は `h`（fd）引数を内部で `F_DUPFD_CLOEXEC` によって複製し、送信後にクローズするのは**その複製だけ**である。したがってリクエスト `receive` で受け取った元の fd をサーバー側が close しない（あるいは `dup` した fd をさらに残す）と、**コンポジタープロセス内にパイプの書き込み端が残り続け、ペースト側が `EOF` を永久に受け取れない**。`offer_receive` では `send_send(source_res, mime, fd)` を呼んだ直後に必ず元の `fd` を `close(fd)` する形に統一し、これを `/proc/<pid>/fd` の pipe 監視とペースト側の `POLLHUP` で実証した。
+
+### 11.5 M3a の検証結果
+
+- 単体テスト: `odin test src/config`（3件：パース・値域エラー・不正色拒否等）、`src/anim`（2件）、`src/wm`（11件：既存8件＋layer 配置 3件）がすべて通過する。
+- 統合セルフテスト（`--m3-test`、テスト用クライアント `tests/m3_client.c`）:
+  - TOML のライブリロード（`gap` 10 → 26、`border_width` 2 → 4 が 400ms 監視で自動反映）と、不正値 `gap = 9999` の拒否（前の `gap = 26` を維持し行番号付きログを出力）。
+  - layer-shell のパネル（top・高さ 36px・exclusive_zone 40）と背景（4 辺アンカー・1280×720）がともにマップされ、タイル用 usable area が `(0, 40, 1280, 680)` に縮小されること、保存したフレーム（PPM）でパネルが上端に描かれタイル窓がその下に並ぶことを画像で確認。
+  - クリップボードとプライマリセレクションの両方で、オーナープロセスからペースト側へ `TESSERA_CLIP_OK_42` がパイプ越しに届き EOF が閉じること（`CLIP_PASTE_OK`・`PRIMARY_PASTE_OK`・`EXIT:0`）。全体として `[self-test] PASS`（exit code 0）。
+- 回帰確認: 従来の M2 `--self-test --spawn-foot` も引き続き `[self-test] PASS` で通過する。

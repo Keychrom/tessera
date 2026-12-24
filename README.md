@@ -7,8 +7,8 @@
 - 言語・描画: **Odin** ＋ **OpenGL ES 3（GLSL ES 3.00）**（C シム最小限併用）
 - 設計の正本: [`DESIGN.md`](./DESIGN.md)
 
-> **Status: M2（タイリングとバネ）完了・まだ開発初期**
-> 既存の Wayland セッション内に `tessera` の窓を開き、その中で複数の `foot` がマスター／スタック・BSP・モノクルのツリー配置で並び、スプリングによる位置・サイズ補間とモード操作（移動／リサイズ）・ポップアップ表示が動く段階です。**日常の実用環境で使える状態ではありません**（TTY/DRM 実機バックエンド、dmabuf、layer-shell、クリップボード、IME 等は未実装）。
+> **Status: M2 完了・M3a（TOML 設定・layer-shell・コピペ）完了 — まだ開発初期**
+> 既存の Wayland セッション内に `tessera` の窓を開き、その中で複数の `foot` がマスター／スタック・BSP・モノクルのツリー配置で並び、スプリングによる位置・サイズ補間・モード操作・ポップアップ表示に加えて、TOML 設定ファイルのライブリロード、layer-shell（外部パネル・壁紙）、クリップボードとプライマリセレクションによるコピペが動く段階です。**日常の実用環境で使える状態ではありません**（TTY/DRM 実機バックエンド、dmabuf、IME・サブサーフェス合成は未実装）。
 
 ---
 
@@ -20,13 +20,19 @@ It does **not** use `wlroots` or `Smithay`: protocol semantics, SHM surface mana
 ### Milestone M2 (Tiling & Springs, on top of M1)
 
 - Runs inside an existing Wayland session (`XDG_RUNTIME_DIR` / `WAYLAND_DISPLAY`) as a regular `xdg_toplevel` window backed by `wl_egl_window` + EGL/GLES3.
-- Exposes its own Wayland socket with `wl_compositor` (v4), `wl_output` (v3), `wl_seat` (v7, keyboard + pointer), `wl_shm` (internal `libwayland-server`), `xdg_wm_base` (v5, with ping/pong liveness check), `zxdg_decoration_manager_v1` (client-side decoration), and minimal `wl_subcompositor` / `wl_data_device_manager` stubs for client compatibility.
+- Exposes its own Wayland socket with `wl_compositor` (v4), `wl_output` (v3), `wl_seat` (v7, keyboard + pointer), `wl_shm` (internal `libwayland-server`), `xdg_wm_base` (v5, with ping/pong liveness check), `zxdg_decoration_manager_v1` (client-side decoration), `wl_subcompositor` (minimal), `zwlr_layer_shell_v1` (v5), `wl_data_device_manager` (v3), and `zwp_primary_selection_device_manager_v1` (v1).
 - **Container tree (`src/wm/tree.odin`)**: pure Odin binary tree with `Split_Dir` (`Horizontal` / `Vertical`) and `ratio` per branch, removal collapsing, directional focus (`focus_in_direction`), tree move/swap (`tree_move_focused` / `tree_swap_leaves`) and subtree ratio resizing (`tree_resize_focused`).
 - **Layouts**: `Master_Stack` (default, `master_ratio` adjustable), `Monocle` (`Alt+M`), and pure-tree **BSP** (`Alt+B` inserts tree splits along horizontal/vertical branches).
 - **Modal operation**: `Normal` mode (cyan focus border) and `Move_Resize` mode (amber border, 3px) managed by a pure state machine (`resolve_mode_binding`). Plain `hjkl`/arrows swap/move the focused window; `Shift+hjkl` resizes splits.
 - **Springs**: logical geometry commits immediately, while rendered rectangles are interpolated by 4 independent springs per window (`spring_x/y/w/h`). Position springs use `stiffness=300, damping=32` (brisk, near-critically damped) and size springs use `stiffness=170, damping=28` (gentler to reduce text distortion).
 - **Popups**: `xdg_popup` surfaces (with `xdg_positioner` anchor/gravity/offset and `reposition`) are composited above tiling toplevels. Clicking outside a popup sends `xdg_popup.popup_done` to dismiss it.
 - **Pointer routing**: hit-tests windows in screen space (popups first, then toplevels) and forwards surface-local coordinates, button events, and scroll (`axis` converted back from `value120` to `wl_fixed_t`).
+
+### Milestone M3a (Config, Layer-shell, Clipboard)
+
+- **TOML config (`src/config/config.odin`)**: pure Odin TOML-subset parser with line-numbered errors and range validation. Searches `$XDG_CONFIG_HOME/tessera/config.toml` → `~/.config/tessera/config.toml` → `/etc/xdg/tessera/config.toml` (or `--config <path>`). Live reload via 400 ms mtime watch and `SIGHUP`; invalid files are rejected while keeping the previous config.
+- **Layer-shell (`c_shim/layer_shell.c` + `src/wm/layer_shell.odin`)**: `zwlr_layer_shell_v1` (`background`, `bottom`, `top`, `overlay`) with anchor-based sizing, exclusive zones (`set_exclusive_zone` shrinks the tiling usable area), margins, keyboard interactivity, initial `configure`/`ack_configure` gating, and explicit layer stacking.
+- **Clipboard & primary selection (`c_shim/data_shim.c`)**: `wl_data_device` and `zwp_primary_selection` selection ownership, MIME offer lists, `receive` fd passing, cancellation on new owner, replay to newly created devices, and keyboard-focus routing. Drag-and-drop is out of scope.
 
 ### Keybindings (inside the nested tessera window)
 
@@ -52,11 +58,11 @@ It does **not** use `wlroots` or `Smithay`: protocol semantics, SHM surface mana
 
 The self-test starts 3 `foot` instances and verifies container-tree leaves and Master_Stack mapping, keyboard delivery, spring interpolation toward Monocle targets, `Alt+B` BSP switching, `Move_Resize` entry (`Alt+R`), resize/move actions and `Esc` exit, popup mapping + outside-click dismissal via `tests/popup_client.c` (`popup_done`, exit code 0), `Alt+Q` closing one window (leaving 2 toplevels and 2 tree leaves), and clean shutdown (socket removed, no leftover processes, exit code 0).
 
-### Known limitations (M2)
+### Known limitations (M3a)
 
 - **SHM buffers only**: `wl_drm` / `zwp_linux_dmabuf_v1` are intentionally **not advertised**. SHM pixels are copied into CPU memory on commit and uploaded via `glTexImage2D`. Size interpolation scales the last committed texture until the client's new size commits (font-cell rounding means buffer size can be slightly smaller than tile target).
 - **Subsurfaces**: subsurface buffers are released immediately and not yet composited. Popups use `on_popup_created` relative coordinates and `reposition`; grab-based stacking across nested multi-level popups is minimal.
-- **Clipboard / primary selection / layer-shell / IME / server-side cursors / TOML config / XWayland / TTY-DRM backend** are future milestones (M3–M4).
+- **Unimplemented**: drag-and-drop (`start_drag`), IME (`text-input-v3` / `input-method-v2`, targeted for M3b), subsurface compositing (M3b), server-side cursors, XWayland, and the TTY/DRM backend.
 
 ---
 
@@ -67,13 +73,16 @@ The self-test starts 3 `foot` instances and verifies container-tree leaves and M
 wlroots も Smithay も使わず、Wayland プロトコルの意味論・合成レンダラ・ウィンドウ管理・空間表現を自分たちの設計で組み上げるコンポジターです。
 「配管（ソケット通信やドライバ窓口）」だけを薄い C シム経由で借り、その上の「振る舞い（窓の配置・バネの動き・カメラ・シェーダー・モード操作）」はすべて自前で書きます。
 
-### 現在動く範囲（M2）
+### 現在動く範囲（M2＋M3a）
 
 - **コンテナツリーと 3 種のタイル配置**: `src/wm/tree.odin` に純粋な Odin の二分木コンテナを実装。窓の挿入（フォーカス中の葉を分割）、削除（親ブランチを畳んで兄弟を昇格）、方向フォーカス、木内の入れ替え・リサイズができます。レイアウトはマスター／スタック（初期値 `master_ratio=0.58`）、モノクル（`Alt+M`）、BSP（`Alt+B`）を切り替えられます。
 - **モード状態機械（通常＋移動／リサイズ）**: 通常モードは水色の枠線、`Move_Resize` モードは琥珀色（3px）の枠線で「今どのモードか」を視覚的に示します。`Move_Resize` モード中はコンポジターがキーを捕捉するため、誤ってアプリ側へショートカットが流れません。
 - **バネ物理による見た目の補間**: 論理配置は即座に確定し、描画位置・サイズだけをスプリング（`stiffness`／`damping`）で補間します。位置は強め（`300, 32`）にして素早く追従させ、サイズは控えめ（`170, 28`）にして文字の歪みを抑えます。
 - **ポップアップ表示と外側クリック解除**: `xdg_positioner` の anchor / gravity / offset に従って計算した座標へ `xdg_popup` を最前面に重ねて描画します。`reposition` にも対応し、ポップアップ外の左クリックで `popup_done` を送って閉じます。
 - **ポインタのルーティング**: 画面上の見た目の矩形（スプリング中の位置を含む）でヒットテストを行い、ポップアップを優先しつつサーフェスローカル座標に変換して `enter` / `motion` / `button` / `axis` を送ります。
+- **TOML 設定とライブリロード（M3a）**: `gap`、`master_ratio`、`layout`、バネの `stiffness` / `damping`、`enabled`（アニメーション切替）、`border_width`、`focus_border_color`、`modifier.key`（`Alt` / `Super`）、`[[bindings]]` の `spawn` を設定ファイルから変更できます。保存の監視（400ms 間隔の mtime チェック）と `SIGHUP` で再読込し、構文エラーや値域外（例: `gap = 9999`）のときは前の設定を維持します。
+- **layer-shell（M3a）**: `waybar` などの外部バーや壁紙クライアント向けに `zwlr_layer_shell_v1` を実装しています。4 レイヤー（`background` / `bottom` / `top` / `overlay`）、アンカー指定のサイズ決定、`set_exclusive_zone` によるタイル用の利用可能領域（usable area）の縮小、初回 `configure` と `ack_configure` の同期に対応しています。layer 窓はタイルツリーに入りません。
+- **コピペ・プライマリセレクション（M3a）**: `wl_data_device`（`text/plain` 等）と `zwp_primary_selection`（中クリック貼り付け用）の両方に対応し、通常のテキストクリップボード操作が動きます（ドラッグ＆ドロップは未対応）。
 
 ### ライセンスと参考実装のルール
 
@@ -147,14 +156,23 @@ WM のコンテナツリー・配置関数・モード状態機械・キーバ�
 mkdir -p build
 odin test src/wm -out:build/test-wm
 odin test src/anim -out:build/test-anim
+odin test src/config -out:build/test-config
 ```
 
-## 設定ファイル（設計予定・M3 で実装）
+## 設定ファイル（M3a で実装）
 
-- 形式: **TOML**
-- 読み込み順: `$XDG_CONFIG_HOME/tessera/config.toml` → `~/.config/tessera/config.toml` → `/etc/xdg/tessera/config.toml` → 内蔵デフォルト
-- ライブリロード（設定ミス時は実行中の設定を維持してエラーを通知）
+- 形式: **TOML**（純粋 Odin のパーサ。サブセット仕様の詳細は `src/config/config.odin`）
+- 読み込み順: `--config <path>` の指定 → `$XDG_CONFIG_HOME/tessera/config.toml` → `~/.config/tessera/config.toml` → `/etc/xdg/tessera/config.toml` → 内蔵デフォルト
+- ライブリロード: ファイル編集保存（400ms ごとの mtime 監視）または `pkill -HUP tessera` で即座に反映。構文ミス・値域外は行番号付きエラーを出して前の設定を維持します。
 - サンプル: [`examples/config.toml`](./examples/config.toml)
+
+### M3a の自動セルフテスト
+
+```bash
+./build/tessera --socket tessera-m3test --config /tmp/tessera-m3.toml --m3-test
+```
+
+`--m3-test` はライブリロード（正常値の反映と不正値の拒否）・layer-shell パネルと背景のマッピングと排他ゾーン適用・クリップボードおよびプライマリセレクションの送受信（`tests/m3_client.c` を使用）を自動検証し、全て成功すると `[self-test] PASS` を出して終了します（`--config` のパスは既存ファイルでなくても構いません）。
 
 ## ロードマップの要約
 
@@ -163,7 +181,8 @@ odin test src/anim -out:build/test-anim
 | M0 | `libwayland-server` で global を公開し、`wayland-info` が通る（完了） |
 | M1 | nested バックエンド＋ GLES3 レンダラ＋ `xdg-shell` で `foot` が開いてタイル・入力・終了ができる（完了） |
 | M2 | コンテナツリー・モード操作・バネ物理の統合・ポップアップ表示（現在ここ・完了） |
-| M3 | layer-shell・コピペ（data-device / primary-selection）・日本語 IME（fcitx5）・TOML 設定 |
+| M3a | TOML 設定とライブリロード・layer-shell・コピペ（data-device / primary-selection）（現在ここ・完了） |
+| M3b | 日本語 IME（text-input-v3 / input-method-v2、fcitx5）・サブサーフェス合成 |
 | M4 | TTY 実機バックエンド（libseat + DRM + GBM）・dmabuf・公開用整備 |
 | M5 | 2パスシェーダー・空間カメラ・複数タイルルールの本実装 |
 
