@@ -47,7 +47,7 @@ typedef struct nested_impl {
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
     struct xkb_state *xkb_state;
-    uint32_t alt_mask, ctrl_mask;
+    uint32_t alt_mask, ctrl_mask, shift_mask;
 
     int configured_width, configured_height;
     int current_width, current_height;
@@ -180,6 +180,7 @@ static void pkb_keymap(void *data, struct wl_keyboard *k, uint32_t format, int f
         ni->xkb_state = xkb_state_new(km);
         ni->alt_mask = xkb_keymap_mod_get_index(km, "Mod1");
         ni->ctrl_mask = xkb_keymap_mod_get_index(km, "Control");
+        ni->shift_mask = xkb_keymap_mod_get_index(km, "Shift");
     }
 }
 
@@ -224,7 +225,10 @@ static void pkb_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t
        We still report to Odin which decides to consume or forward. */
     if (ni->hooks.on_key) ni->hooks.on_key(ni->user, key, state, time, sym, (alt_held || utf8[0] == 0) ? NULL : utf8);
     if (ni->hooks.on_modifiers) {
-        ni->hooks.on_modifiers(ni->user, depressed, latched, locked, group, depressed & (1u << ni->alt_mask), (ni->ctrl_mask != XKB_MOD_INVALID ? depressed & (1u << ni->ctrl_mask) : 0));
+        uint32_t alt_b = (ni->alt_mask != XKB_MOD_INVALID) ? (xkb_state_mod_index_is_active(ni->xkb_state, ni->alt_mask, XKB_STATE_MODS_DEPRESSED) != 0) : 0;
+        uint32_t ctrl_b = (ni->ctrl_mask != XKB_MOD_INVALID) ? (xkb_state_mod_index_is_active(ni->xkb_state, ni->ctrl_mask, XKB_STATE_MODS_DEPRESSED) != 0) : 0;
+        uint32_t shift_b = (ni->shift_mask != XKB_MOD_INVALID) ? (xkb_state_mod_index_is_active(ni->xkb_state, ni->shift_mask, XKB_STATE_MODS_DEPRESSED) != 0) : 0;
+        ni->hooks.on_modifiers(ni->user, depressed, latched, locked, group, alt_b, ctrl_b, shift_b);
     }
 }
 
@@ -234,6 +238,12 @@ static void pkb_modifiers(void *data, struct wl_keyboard *k, uint32_t serial,
     nested_impl *ni = data;
     if (ni->xkb_state) {
         xkb_state_update_mask(ni->xkb_state, mods_dep, mods_lat, mods_lock, 0, 0, group);
+        if (ni->hooks.on_modifiers) {
+            uint32_t alt_b = (ni->alt_mask != XKB_MOD_INVALID) ? (xkb_state_mod_index_is_active(ni->xkb_state, ni->alt_mask, XKB_STATE_MODS_DEPRESSED) != 0) : 0;
+            uint32_t ctrl_b = (ni->ctrl_mask != XKB_MOD_INVALID) ? (xkb_state_mod_index_is_active(ni->xkb_state, ni->ctrl_mask, XKB_STATE_MODS_DEPRESSED) != 0) : 0;
+            uint32_t shift_b = (ni->shift_mask != XKB_MOD_INVALID) ? (xkb_state_mod_index_is_active(ni->xkb_state, ni->shift_mask, XKB_STATE_MODS_DEPRESSED) != 0) : 0;
+            ni->hooks.on_modifiers(ni->user, mods_dep, mods_lat, mods_lock, group, alt_b, ctrl_b, shift_b);
+        }
     }
 }
 static void pkb_repeat_info(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay) { (void)d;(void)k;(void)rate;(void)delay; }

@@ -211,6 +211,9 @@ static void surface_handle_commit(struct wl_client *client, struct wl_resource *
     if (ts_xdg_on_surface_commit(sc)) {
         surface_release_pending(sc);
         sc->has_buffer = 0;
+        /* Always fire frame callbacks even when the buffer is held/rejected so the
+           client is never left waiting indefinitely on wl_surface.frame callbacks. */
+        ts_flush_frame_callbacks(sc);
         return;
     }
 
@@ -771,8 +774,10 @@ void ts_keyboard_send_modifiers(ts_server *s, uint32_t depressed, uint32_t latch
     }
 }
 
-void ts_pointer_send_motion(ts_server *s, uint64_t surface_id, int32_t x, int32_t y, uint32_t time_ms) {
+void ts_pointer_send_motion(ts_server *s, uint64_t surface_id, int32_t screen_x, int32_t screen_y, int32_t surf_x, int32_t surf_y, uint32_t time_ms) {
     if (!s) return;
+    s->ptr_last_screen_x = screen_x;
+    s->ptr_last_screen_y = screen_y;
     struct seat_client *ksc;
     wl_list_for_each(ksc, &s->seat_clients, link) {
         if (!ksc->pointer) continue;
@@ -790,10 +795,10 @@ void ts_pointer_send_motion(ts_server *s, uint64_t surface_id, int32_t x, int32_
             if (!sc || !sc->wl_res || wl_resource_get_client(sc->wl_res) != kc) continue;
             if (s->ptr_focus_id != surface_id) {
                 wl_pointer_send_enter(ksc->pointer, wl_display_next_serial(s->display), sc->wl_res,
-                                      wl_fixed_from_int(x), wl_fixed_from_int(y));
+                                      wl_fixed_from_int(surf_x), wl_fixed_from_int(surf_y));
                 s->ptr_focus_id = surface_id;
             } else {
-                wl_pointer_send_motion(ksc->pointer, time_ms, wl_fixed_from_int(x), wl_fixed_from_int(y));
+                wl_pointer_send_motion(ksc->pointer, time_ms, wl_fixed_from_int(surf_x), wl_fixed_from_int(surf_y));
             }
         }
         if (ver >= 5) wl_pointer_send_frame(ksc->pointer);
@@ -809,6 +814,21 @@ void ts_pointer_send_button(ts_server *s, uint32_t button, uint32_t state, uint3
     wl_list_for_each(ksc, &s->seat_clients, link) {
         if (ksc->pointer && wl_resource_get_client(ksc->pointer) == wl_resource_get_client(sc->wl_res)) {
             wl_pointer_send_button(ksc->pointer, wl_display_next_serial(s->display), time_ms, button, state);
+        }
+    }
+    ts_server_flush_clients(s);
+}
+
+void ts_pointer_send_axis(ts_server *s, uint32_t axis, int32_t value_fixed, uint32_t time_ms) {
+    if (!s || !s->ptr_focus_id) return;
+    ts_surface_ctx *sc = ts_server_find_surface(s, s->ptr_focus_id);
+    if (!sc || !sc->wl_res) return;
+    struct seat_client *ksc;
+    wl_list_for_each(ksc, &s->seat_clients, link) {
+        if (ksc->pointer && wl_resource_get_client(ksc->pointer) == wl_resource_get_client(sc->wl_res)) {
+            uint32_t ver = wl_resource_get_version(ksc->pointer);
+            wl_pointer_send_axis(ksc->pointer, time_ms, axis, value_fixed);
+            if (ver >= 5) wl_pointer_send_frame(ksc->pointer);
         }
     }
     ts_server_flush_clients(s);

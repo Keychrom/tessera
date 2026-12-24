@@ -1,6 +1,6 @@
-# Waylandコンポジター 設計書（公開版 v0.4）
+# Waylandコンポジター 設計書（公開版 v0.5）
 
-> **進捗メモ（v0.4）**: M0（最小 global 公開）と M1（nested バックエンド＋GLES3 SHM 合成＋`xdg-shell` による `foot` のタイル表示・キー/フォーカス操作・クリーン終了）を完了した。M1 の具体的な実装構成と仕様判断は §9 に追記した。
+> **進捗メモ（v0.5）**: M0（最小 global 公開）・M1（nested バックエンド＋GLES3 SHM 合成＋`xdg-shell` による `foot` のタイル表示・キー/フォーカス操作・クリーン終了）に加え、**M2（コンテナツリー・純粋配置関数・方向フォーカス・通常／移動モードの状態機械・バネ物理・`xdg_popup` 表示）**を完了した。M1 の記録は §9、M2 の設計判断と検証結果は §10 に記載する。
 
 wlroots / Smithay を使わず、プロトコルの意味論・合成描画・ウィンドウ管理・独自の空間表現を自前で実装するタイリングコンポジターの設計書。
 本書は Git 管理用の正本（Markdown）であり、レビューは diff で差分を読めるよう短い文・段落で書く。
@@ -345,9 +345,9 @@ sudo pacman -S --needed foot weston swaybg fuzzel fcitx5 fcitx5-im waybar
 
 1. `wl_surface` 作成後、`xdg_surface` と `xdg_toplevel` が作られると `on_surface_created`／`on_toplevel_created` が Odin に届き、状態は `Configuring` になる。
 2. Odin は現在の出力サイズとタイルレイアウトから初期矩形を計算して `ts_xdg_send_toplevel_configure` を呼ぶ。状態配列には `TILED_LEFT` / `TILED_RIGHT` / `TILED_TOP` / `TILED_BOTTOM` と（フォーカス時のみ）`ACTIVATED` を含め、**`MAXIMIZED` は含めない**。`MAXIMIZED` を付けると一部のクライアントがサイズ指定を厳密な最大化扱いし、タイル寸法を無視するためである。
-3. クライアントが `ack_configure(serial)` を送ると `last_acked_serial` が更新される。ack 前のバッファ commit は即座に `wl_buffer.release` を返して保留し、クライアントを切り離さない。
-4. ack 済みの configure シリアルに対応するバッファが commit された時点で `Mapped` に遷移し、テクスチャへアップロードして画面に描く。
-5. レイアウト変更時は、クライアントが現在表示しているバッファサイズとタイル矩形が異なる場合にのみ configure を送り、重複する未 ack configure の嵐を防ぐ。
+3. クライアントが `ack_configure(serial)` を送ると `last_acked_serial` が更新される。（M2 で変更）M1 では ack 前のバッファ commit を破棄していたが、xdg-shell では古い configure への応答バッファを commit する権利があるため、**M2 以降はバッファを破棄せず通常どおり current に昇格させる**。保留する場合でも `wl_surface.frame` コールバックは必ず発火させる。
+4. バッファ付きの commit が current バッファとして採用された時点で `Mapped` に遷移し、テクスチャへアップロードして画面に描く。
+5. レイアウト変更時は、**クライアントが commit したバッファサイズではなく最後に送信した configure 目標サイズ（`last_cfg_w/h`）**と新しいタイル矩形を比較する（`foot` のようにフォントセル単位へ丸めたバッファを返すクライアントと無限に configure を送り合わないようにするため）。
 
 `xdg-decoration` は `client-side` を返すため、`foot` などのクライアントが自分でタイトルバーや閉じるボタンを描く。tessera 本体は枠線（フォーカス時は水色、非フォーカス時は暗いグレー）だけを描画する。
 
@@ -372,4 +372,58 @@ M1 では `wl_drm` / `zwp_linux_dmabuf_v1` を公開しない。これにより 
 
 - 単体テスト: `odin test src/wm`（配置・フォーカス・キーバインド）と `odin test src/anim`（スプリング）が全件通過する。
 - 統合検証: `--self-test --spawn-foot` で `foot` を2枚起動し、両方が `ack_configure` → マッピング → タイル配置されること、キー送信でエラー（`compositor bug` 等）が出ないこと、Alt+J のフォーカス移動、Alt+M の `Master_Stack` ↔ `Monocle` 切替、Alt+Q の `xdg_toplevel.close` による1枚クローズ、その後の終了でソケット・子プロセスが残らないことを確認する。
-- 残課題: SHM のみの取り込み（dmabuf 未対応）、`xdg_popup`・サブサーフェスの画面合成未実装、クリップボード／プライマリセレクション未実装（`wl_data_device` はスタブ）、クライアントサイドカーソルのみ（ポインタ位置にサーバーカーソルは未描画）。これらは M2〜M4 で解消する。
+- 残課題（M1 時点）: SHM のみの取り込み（dmabuf 未対応）、`xdg_popup`・サブサーフェスの画面合成未実装、クリップボード／プライマリセレクション未実装（`wl_data_device` はスタブ）、クライアントサイドカーソルのみ。ポップアップについては M2 で解消した（§10 参照）。サブサーフェス合成・コピペ・カーソル・dmabuf は M3〜M4 で解消する。
+
+---
+
+## 10. M2 実装の設計記録（タイリングとバネ）
+
+### 10.1 コンテナツリーと純粋配置（`src/wm/tree.odin`）
+
+- 固定長配列（`MAX_TREE_NODES = 128`）とフリーリストによる二分木 `Container_Tree` を採用し、動的確保や GC を伴わない GL 非依存の純粋 Odin 構造とした。
+- 各分岐（`Branch`）は分割方向 `dir`（`Horizontal`：左|右、`Vertical`：上／下）と左（または上）子へ割り当てる比率 `ratio`（0.1〜0.9 にクランプ）を持つ。
+- 挿入（`tree_insert`）はフォーカス中の葉を分割し、指定葉がない場合は右端の葉を分割する。削除（`tree_remove`）は対象葉と親分岐を解放し、兄弟ノードを親の位置へ昇格させる。
+- 矩形計算は `tree_collect_leaves` の DFS 順に `surface_id` と矩形を対応付ける。`Master_Stack` / `Monocle` は `compute_layout` を使用し、`BSP` はツリー各分岐の `dir` と `ratio` をそのまま辿る純粋再帰関数 `tree_compute_bsp` で計算する。
+- 方向フォーカス（`focus_in_direction`）は各矩形の中心座標を基準に、指定方向にある窓のうちユークリッド距離（直交方向のズレに重いペナルティを加算）が最小の窓を選ぶ。
+- 移動（`tree_move_focused`）は指定方向に隣接する葉を探して `tree_swap_leaves` で交換し、リサイズ（`tree_resize_focused`）はフォーカス葉までの `left`/`right` の経路を辿って、分岐ごとにフォーカス側が左（または上）にあるかを判定してから `ratio` を増減させる。これにより入れ子の BSP でも「窓の右を広げる」操作の方向が常に正しく一致する。
+
+### 10.2 モード状態機械と枠線表現（`src/wm/wm_state.odin`）
+
+- モードは `Mode`（`.Normal` / `.Move_Resize`）として保持し、キー判定は純粋関数 `resolve_mode_binding(keysym, mode, alt_down, shift_down)` に一元化した。
+- `Normal` では `Alt` 押下時のみコンポジターキーバインドとして解釈する（`Alt+Enter` 起動、`Alt+Q` 閉鎖、`Alt+J/K` 巡回、`Alt+矢印` 方向フォーカス、`Alt+M` モノクル、`Alt+B` BSP、`Alt+R` モード遷移）。
+- `Move_Resize` は通常モードと異なり、Alt なしの `hjkl`／矢印で移動、`Shift` 付きでリサイズを行い、`Esc` / `Enter` / `r` で退出する。モード中の未割当キーはクライアントへ転送せずコンポジターが消費する（アプリへの意図しない文字入力防止）。
+- モードの視覚的表示はフォーカス窓の枠線に連動させる。通常モードは水色（RGB: 0.35, 0.70, 1.0、2px）、`Move_Resize` は琥珀色（1.0, 0.62, 0.15、3px）とし、フォーカス移動なしでも「今モード内にいること」を画面上で判別できる。
+
+### 10.3 バネ物理とサイズ補間の制約
+
+- 各 `Window_Item` が 4 本の `anim.Spring`（`spring_x/y/w/h`）を持つ。論理矩形（タイル目標値）はキー入力の瞬間に `target` として即確定し、描画矩形だけをスプリングで補間する。
+- パラメータは設計書 §6 の方針どおり、位置に強め（`stiffness=300, damping=32`、減衰比 ζ ≈ 0.92）、サイズに控えめ（`stiffness=170, damping=28`、ζ ≈ 1.07 でオーバーシュートなし）を採用する。新規マップ窓は初回の論理位置からスタートさせ（`spring_init`）、画面外 `(0,0)` から飛来させない。
+- 時計は `redraw_callback` 内で壁時計（`time.now()`）の経過時間 `dt` を取り（上限 200ms でクランプ）、スプリングが 1 本でも `is_settled` でなければ次フレームの redraw を再スケジュールする。`wl_surface.frame` コールバックはクライアントへの描画合図であり、コンポジターのアニメーション時計には使わない。
+- **既知の制約**: 現状の 1 パス blit はクライアントがコミットした最新テクスチャを補間後の `rc.w × rc.h` に拡縮して描くため、サイズ変化中は文字が一時的に伸縮する。`foot` は configure 値から高さ方向をフォントセルへ丸めるため（例: 356 → 330）、クライアントの commit サイズとタイル目標サイズには数ピクセルの差が生じる。サイズスプリングが収束してタイル目標に達した後も `record.width/height` がタイル寸法と完全一致するとは限らないが、`rc` と最後の configure 目標は一致する。
+
+### 10.4 `xdg_popup` 合成・`reposition`・解除
+
+- `xdg_positioner` の `size` / `anchor_rect` / `anchor` / `gravity` / `offset` から相対座標 `(x, y)` とサイズを計算する純粋関数 `ts_positioner_compute` を C シムに用意し、`get_popup` 時と `reposition` 時に使用する。
+- ポップアップ窓は `Window_Item.is_popup` を持ち、コンテナツリー（`tree_insert`）には入れずタイル配置の対象外とする。描画はタイル窓（非フォーカス → フォーカス）の後に最前面へ薄い暗枠付きで行う。
+- `reposition` は C シムで新しい `(x, y, w, h)` を計算して `xdg_popup.configure` と `repositioned(token)` を送り、Odin フック `on_popup_repositioned` で Odin 側の相対位置も更新する。
+- ポップアップ解除（`ts_xdg_dismiss_popups`）は現在開いているすべての `xdg_popup` に `xdg_popup.popup_done` を送信する。ヒットテストはスプリング中の見た目の位置を含む `window_screen_rect` を使い、ポップアップを最優先、次にタイル窓（フォーカス窓を優先）の順で調べる。ポップアップ外の左クリックで `ts_xdg_dismiss_popups` を呼び、ポインタイベントはサーフェスローカル座標（`screen - window_origin`）へ変換して送る。
+
+### 10.5 M2 で修正したバッファ・configure の重要な不具合
+
+M2 の複数窓検証（`foot` 3枚並列）で、以下 2 つの原因が組み合わさって窓のテクスチャが古いまま・サイズ 0 になる不具合が起きた。仕様の正本（xdg-shell / wl_surface）に照らして次のように修正した。
+
+1. **ack 前バッファの破棄と frame callback の停止**: M1 では「未 ack の configure がある」と `ts_xdg_on_surface_commit` が新しい SHM バッファを解放して保留していた。その際に `ts_flush_frame_callbacks` が呼ばれない早期 return パスがあり、クライアント（`foot`）が `wl_surface.frame` の完了を永遠に待つ状態になっていた。また `surface_handle_commit` は `current_w` を `has_buffer` から計算するため、保留と無関係な `has_buffer` フラグのリセットで Odin 側 `record.width` が `0` に書き換わる経路があった。**修正**: バッファは ack 状態に関わらず受け入れて current に昇格させる。保留処理を行うコードパスでも `ts_flush_frame_callbacks` を必ず実行する。Odin 側は `has_buffer != 0` のときだけ `record.width/height` を更新する。
+2. **フォントセル丸めによる configure 無限ループ**: `foot` は `height = 356` の configure に対し `height = 330`（セル高の倍数）のバッファを返す。そのため「committed バッファサイズ ≠ タイル目標サイズなら configure を送る」という M1 の判定では、無限に resize configure を送り続けていた。**修正**: `last_cfg_w` / `last_cfg_h`（最後に送った configure サイズ）とタイル目標を比較し、タイル配置そのものが変化したときだけ configure を送る。`Move_Resize` モードでのリサイズは、マスター／スタックでは `master_ratio`（0.15〜0.85 にクランプ）、BSP／ツリー配置では該当分岐の `ratio` を更新する。
+
+### 10.6 M2 の検証とテスト用クライアント
+
+- 単体テスト: `odin test src/wm`（8件。ツリーの挿入・削除・BSP 領域収束・方向フォーカス・移動・リサイズ、モード状態機械の遷移と Shift リサイズ判定を含む）と `odin test src/anim`（2件）が全件通過する。
+- テスト用クライアント（`tests/popup_client.c`）: 純緑（0,180,60）の 300×200 `xdg_toplevel` と、相対位置 `(20,20)` の純マゼンタ（210,0,210）160×100 `xdg_popup` を持つ最小 Wayland クライアント。`build.sh` が `build/popup_client` としてビルドし、シェルの `foot` に依存せずポップアップの位置・色・スタッキング・`popup_done` を決定論的に検証できる。
+- 統合セルフテスト: `--self-test --spawn-foot` は約 20 秒で以下を自動実行し、失敗時は exit code 1 を返す。全工程成功時は `[self-test] PASS` を出力して exit code 0 で終了し、ソケット・子プロセスの残存がないことを確認する。
+  1. `foot` 3枚のマッピング、コンテナツリーの葉数（3）、`record.width/height` と `tex_w/tex_h` の一致を検証。
+  2. `Alt+M` で Monocle へ切替え、スタック側窓のスプリング位置が目標（`x=0`）へ向かって時間積分されることを検証。
+  3. `Alt+B` で BSP 切替、`Alt+R` で `Move_Resize` 入り、Shift+L リサイズ・`j` 移動・`Esc` 退出を検証。
+  4. `popup_client` を起動し、ポップアップがマップされて表示された状態でスクリーンショット（`--dump-popup`）を保存後、ポップアップ外クリックで `popup_done` が送られてポップアップが閉じ（`popup_client` は `POPUP_DONE` と `POPUP_CLIENT_EXIT 0` を出力）、状態が `.Popup` 以外へ戻ることを検証。
+  5. 元の `foot` へフォーカスして `Alt+Q` を送り、マップ済みトップレベルが 2 枚・ツリーの葉が 2 枚に減ることを検証して終了する。
+- 描画の目視・ピクセル確認: `--dump-frame <ppm>`（指定した経過時間 `--dump-at-ms` またはポップアップ表示中のフレーム）で `glReadPixels` から PPM を保存できるようにし、`foot` 3窓のマスター／スタック分割と水色枠線、緑の親窓に重なるマゼンタのポップアップの位置・色が正しいことを画像とピクセル値の双方で確認した。
+- 残課題（M3 以降）: サブサーフェスの合成、クリップボード（`wl_data_device` 本実装）・プライマリセレクション、layer-shell（外部バー・壁紙）、IME（text-input-v3 / input-method-v2）、TOML 設定ファイルとライブリロード、dmabuf、サーバーサイドカーソル、TTY/DRM バックエンド。

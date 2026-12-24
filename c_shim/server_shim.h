@@ -52,9 +52,10 @@ void ts_keyboard_clear_focus(ts_server *s);
 void ts_keyboard_send_key(ts_server *s, uint32_t key, uint32_t state, uint32_t time_ms);
 void ts_keyboard_send_modifiers(ts_server *s, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group);
 
-/* Pointer delivery (surface-local coordinates). Pass 0 for leave. */
-void ts_pointer_send_motion(ts_server *s, uint64_t surface_id, int32_t x, int32_t y, uint32_t time_ms);
+/* Pointer delivery (screen_x/y tracked internally, surf_x/surf_y in surface-local coords). */
+void ts_pointer_send_motion(ts_server *s, uint64_t surface_id, int32_t screen_x, int32_t screen_y, int32_t surf_x, int32_t surf_y, uint32_t time_ms);
 void ts_pointer_send_button(ts_server *s, uint32_t button, uint32_t state, uint32_t time_ms);
+void ts_pointer_send_axis(ts_server *s, uint32_t axis, int32_t value_fixed, uint32_t time_ms);
 void ts_pointer_send_frame(ts_server *s);
 
 ts_server *ts_server_create(const char *socket_name, char *out_socket, size_t out_cap);
@@ -94,10 +95,12 @@ typedef struct ts_xdg_hooks {
     void (*on_toplevel_resize_edge)(void *user, uint64_t surface_id, uint32_t edges);
     void (*on_popup_created)(void *user, uint64_t surface_id, uint64_t parent_surface_id, int32_t x, int32_t y, int32_t w, int32_t h);
     void (*on_popup_destroyed)(void *user, uint64_t surface_id);
+    void (*on_popup_repositioned)(void *user, uint64_t surface_id, int32_t x, int32_t y, int32_t w, int32_t h);
 } ts_xdg_hooks;
 
 void ts_server_set_xdg_hooks(ts_server *s, const ts_xdg_hooks *hooks, void *user);
 int ts_xdg_send_toplevel_configure(ts_server *s, uint64_t surface_id, int32_t w, int32_t h, bool activated);
+void ts_xdg_dismiss_popups(ts_server *s);
 void ts_xdg_send_toplevel_close(ts_server *s, uint64_t surface_id);
 int ts_xdg_send_popup_configure(ts_server *s, uint64_t surface_id, int32_t x, int32_t y, int32_t w, int32_t h);
 

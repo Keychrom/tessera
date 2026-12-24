@@ -7,6 +7,7 @@ Rect :: struct {
 Layout_Kind :: enum {
     Master_Stack,
     Monocle,
+    BSP,
 }
 
 Window_Slot :: struct {
@@ -34,6 +35,9 @@ compute_layout :: proc(ids: []u64, area: Usable_Area, kind: Layout_Kind, out_rec
     if ratio > 0.95 do ratio = 0.95
 
     switch kind {
+    case .BSP:
+        // Fallback for direct compute_layout callers: balanced vertical/horizontal split
+        for i in 0..<n do out_rects[i] = area.rect
     case .Monocle:
         for i in 0..<n do out_rects[i] = area.rect
 

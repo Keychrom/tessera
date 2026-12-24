@@ -291,7 +291,29 @@ static void pop_destroy_func(struct wl_resource *r) {
 }
 
 static void pop_destroy_req(struct wl_client *c, struct wl_resource *r) { (void)c; wl_resource_destroy(r); }
-static void pop_grab(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t serial) { (void)c;(void)r;(void)seat;(void)serial; }
+static bool g_popup_grabbed = false;
+static void pop_grab(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t serial) {
+    (void)c; (void)r; (void)seat; (void)serial;
+    g_popup_grabbed = true;
+}
+void ts_xdg_dismiss_popups(ts_server *s) {
+    if (!s) return;
+    g_popup_grabbed = false;
+    ts_surface_ctx *sc;
+    // Iterate over snapshot of surface ids to avoid use-after-free while callbacks run
+    uint64_t ids[64];
+    int n = 0;
+    wl_list_for_each(sc, &s->surfaces, link) {
+        if (n < 64 && sc->xds && sc->xds->popup_res) ids[n++] = sc->id;
+    }
+    for (int i = 0; i < n; i++) {
+        ts_surface_ctx *psc = ts_server_find_surface(s, ids[i]);
+        if (psc && psc->xds && psc->xds->popup_res) {
+            xdg_popup_send_popup_done(psc->xds->popup_res);
+        }
+    }
+    ts_server_flush_clients(s);
+}
 static void pop_reposition(struct wl_client *c, struct wl_resource *r, struct wl_resource *positioner, uint32_t token) {
     (void)c;
     struct ts_xdg_surface *xds = wl_resource_get_user_data(r);
@@ -304,6 +326,9 @@ static void pop_reposition(struct wl_client *c, struct wl_resource *r, struct wl
                               pc->offset_x, pc->offset_y, pw, ph,
                               &x, &y, &w, &h) == 0) {
         ts_xdg_send_popup_configure(xds->sc->server, xds->sc->id, x, y, w, h);
+        if (xds->sc->server->xdg_hooks.on_popup_repositioned) {
+            xds->sc->server->xdg_hooks.on_popup_repositioned(xds->sc->server->xdg_user, xds->sc->id, x, y, w, h);
+        }
         if (wl_resource_get_version(r) >= 3) xdg_popup_send_repositioned(r, token);
     }
 }
@@ -574,13 +599,11 @@ int ts_xdg_on_surface_commit(ts_surface_ctx *sc) {
         return 0;
     }
 
-    if (sc->has_buffer && xds->last_acked_serial != xds->last_configure_serial) {
-        /* Not yet acked: hold buffer without killing client (client may commit multiple frames). */
-        if (sc->pending_buffer) wl_buffer_send_release(sc->pending_buffer);
-        sc->pending_buffer = NULL;
-        sc->has_buffer = 0;
-        return 1;
-    }
+    /* Never drop client buffers on unacked configure serials: clients are allowed to
+       commit buffers in response to older configure serials (xdg-shell protocol).
+       Dropping them without frame callbacks stalls clients (e.g. foot) permanently.
+       Accept the committed buffer and let the next configure cycle converge. */
+    (void)sc;
     return 0;
 }
 

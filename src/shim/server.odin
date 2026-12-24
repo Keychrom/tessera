@@ -21,6 +21,7 @@ XDG_Toplevel_Text_Proc :: #type proc "c" (user: rawptr, surface_id: u64, text: c
 XDG_Toplevel_Resize_Edge_Proc :: #type proc "c" (user: rawptr, surface_id: u64, edges: u32)
 XDG_Popup_Created_Proc :: #type proc "c" (user: rawptr, surface_id: u64, parent_id: u64, x: i32, y: i32, w: i32, h: i32)
 XDG_Popup_Destroyed_Proc :: #type proc "c" (user: rawptr, surface_id: u64)
+XDG_Popup_Repositioned_Proc :: #type proc "c" (user: rawptr, surface_id: u64, x: i32, y: i32, w: i32, h: i32)
 
 XDG_Hooks :: struct {
     on_toplevel_created:      XDG_Toplevel_Created_Proc,
@@ -33,12 +34,13 @@ XDG_Hooks :: struct {
     on_toplevel_resize_edge:  XDG_Toplevel_Resize_Edge_Proc,
     on_popup_created:         XDG_Popup_Created_Proc,
     on_popup_destroyed:       XDG_Popup_Destroyed_Proc,
+    on_popup_repositioned:    XDG_Popup_Repositioned_Proc,
 }
 
 Nested_On_Resize_Proc :: #type proc "c" (user: rawptr, w: i32, h: i32)
 Nested_On_Close_Proc :: #type proc "c" (user: rawptr)
 Nested_On_Key_Proc :: #type proc "c" (user: rawptr, key: u32, state: u32, time_ms: u32, keysym: u32, utf8_text: cstring)
-Nested_On_Mods_Proc :: #type proc "c" (user: rawptr, depressed: u32, latched: u32, locked: u32, group: u32, alt_down: u32, ctrl_down: u32)
+Nested_On_Mods_Proc :: #type proc "c" (user: rawptr, depressed: u32, latched: u32, locked: u32, group: u32, alt_down: u32, ctrl_down: u32, shift_down: u32)
 Nested_On_Ptr_Motion_Proc :: #type proc "c" (user: rawptr, x: i32, y: i32, time_ms: u32)
 Nested_On_Ptr_Button_Proc :: #type proc "c" (user: rawptr, button: u32, state: u32, time_ms: u32)
 Nested_On_Ptr_Axis_Proc :: #type proc "c" (user: rawptr, axis: u32, value120: i32, time_ms: u32)
@@ -80,12 +82,14 @@ foreign shim_lib {
     ts_keyboard_clear_focus :: proc(s: rawptr) ---
     ts_keyboard_send_key :: proc(s: rawptr, key: u32, state: u32, time_ms: u32) ---
     ts_keyboard_send_modifiers :: proc(s: rawptr, depressed: u32, latched: u32, locked: u32, group: u32) ---
-    ts_pointer_send_motion :: proc(s: rawptr, surface_id: u64, x: i32, y: i32, time_ms: u32) ---
+    ts_pointer_send_motion :: proc(s: rawptr, surface_id: u64, screen_x: i32, screen_y: i32, surf_x: i32, surf_y: i32, time_ms: u32) ---
     ts_pointer_send_button :: proc(s: rawptr, button: u32, state: u32, time_ms: u32) ---
+    ts_pointer_send_axis :: proc(s: rawptr, axis: u32, value_fixed: i32, time_ms: u32) ---
     ts_pointer_send_frame :: proc(s: rawptr) ---
 
     ts_xdg_send_toplevel_configure :: proc(s: rawptr, surface_id: u64, w: i32, h: i32, activated: bool) -> c.int ---
     ts_xdg_send_toplevel_close :: proc(s: rawptr, surface_id: u64) ---
+    ts_xdg_dismiss_popups :: proc(s: rawptr) ---
     ts_xdg_send_popup_configure :: proc(s: rawptr, surface_id: u64, x: i32, y: i32, w: i32, h: i32) -> c.int ---
     ts_xdg_tick_pings :: proc(s: rawptr, now_ms: u64) ---
 

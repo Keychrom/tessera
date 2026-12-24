@@ -17,7 +17,7 @@ typedef struct ts_nested_hooks {
     void (*on_close)(void *user);
     /* wayland_key is evdev keycode without +8; utf8_text may be NULL if non-printable */
     void (*on_key)(void *user, uint32_t key, uint32_t state, uint32_t time_ms, uint32_t keysym, const char *utf8_text);
-    void (*on_modifiers)(void *user, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group, uint32_t alt_mask, uint32_t ctrl_mask);
+    void (*on_modifiers)(void *user, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group, uint32_t alt_down, uint32_t ctrl_down, uint32_t shift_down);
     void (*on_pointer_motion)(void *user, int32_t x, int32_t y, uint32_t time_ms);
     void (*on_pointer_button)(void *user, uint32_t button, uint32_t state, uint32_t time_ms);
     void (*on_pointer_axis)(void *user, uint32_t axis, int32_t value120, uint32_t time_ms);

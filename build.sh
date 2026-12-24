@@ -53,9 +53,24 @@ for gen in xdg-shell-protocol.c xdg-decoration-protocol.c; do
 done
 ar rcs "$BUILD_DIR/libshim.a" "${OBJS[@]}"
 
+EXTRA_SYSROOT=()
+if [[ -n "${TESSERA_SYSROOT:-}" ]]; then
+    EXTRA_SYSROOT=(--sysroot="$TESSERA_SYSROOT" -B"$TESSERA_SYSROOT/usr/lib/x86_64-linux-gnu")
+fi
+
+if [[ -f "$ROOT_DIR/tests/popup_client.c" ]]; then
+    echo "[2b/3] Building popup test client..."
+    clang -O2 -Wall -Wno-unused-parameter "${EXTRA_SYSROOT[@]}" -I"$GEN_DIR" $(pkg-config --cflags wayland-client) \
+        "$ROOT_DIR/tests/popup_client.c" "$BUILD_DIR/xdg-shell-protocol.o" \
+        -o "$BUILD_DIR/popup_client" $(pkg-config --libs wayland-client) \
+        ${TESSERA_EXTRA_LINK_FLAGS:-}
+fi
+
 echo "[3/3] Building tessera (Odin)..."
 LIBS=($(pkg-config --libs "${PKGS[@]}"))
+SYSROOT_LINK_FLAGS=""
+for f in "${EXTRA_SYSROOT[@]}"; do SYSROOT_LINK_FLAGS="$SYSROOT_LINK_FLAGS $f"; done
 odin build "$ROOT_DIR/src" -out:"$BUILD_DIR/tessera" -debug \
-    -extra-linker-flags:"-L$BUILD_DIR ${LIBS[*]}"
+    -extra-linker-flags:"$SYSROOT_LINK_FLAGS -L$BUILD_DIR $TESSERA_EXTRA_LINK_FLAGS ${LIBS[*]}"
 
 echo "Built: $BUILD_DIR/tessera"

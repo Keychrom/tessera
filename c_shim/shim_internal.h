@@ -82,6 +82,7 @@ struct ts_server {
     uint64_t next_surface_id;
     uint64_t kb_focus_id;
     uint64_t ptr_focus_id;
+    int32_t ptr_last_screen_x, ptr_last_screen_y;
 
     uint32_t mods_depressed, mods_latched, mods_locked, mods_group;
 
