@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=tessera
+Comment=tessera Wayland tiling compositor
+Exec=/usr/local/bin/tessera-session
+Type=Application
+Keywords=wm;tiling;wayland;
+DesktopNames=tessera

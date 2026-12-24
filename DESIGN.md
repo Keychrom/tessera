@@ -1,0 +1,325 @@
+# Waylandコンポジター 設計書（公開版 v0.3）
+
+wlroots / Smithay を使わず、プロトコルの意味論・合成描画・ウィンドウ管理・独自の空間表現を自前で実装するタイリングコンポジターの設計書。
+本書は Git 管理用の正本（Markdown）であり、レビューは diff で差分を読めるよう短い文・段落で書く。
+
+- 対象環境: Linux / Mesa 系 GPU（第一対象は AMD Radeon と Intel）、tty および nested（既存 Wayland セッション内）での起動
+- 言語: Odin（C シム最小限併用）`[仮定]`
+- 描画 API: OpenGL ES 3（GLSL ES 3.00）`[仮定]`
+- WM 方式: タイリング主体 ＋ バネ物理・シェーダー・空間カメラ・モード操作
+- 自前化のライン: `libwayland-server`・`libdrm`・`gbm`・`EGL`・`libinput`・`libxkbcommon`・`libseat` を薄い C シムとして借用
+- ライセンス: MIT（第三者著作物の表示を `THIRD_PARTY_NOTICES` で維持）
+- 状態表記: `[確定]` は確定要件、`[仮定]` は推奨案を仮採用した事項
+
+---
+
+## 1. 設計思想と要件
+
+### 1.1 設計思想（公開・一般利用を前提にする）
+
+この WM は GitHub で公開し、作者以外の誰でもインストールして日常使いできるソフトウェアを目指す。
+そのための優先順位は次の通りとし、**下位の独自性のために上位の安定性や互換性を犠牲にしない**。
+
+1. **利用者の作業を守る（安全性・復旧性）**
+   - 他人の作業環境で動く以上、コンポジターのクラッシュやハングは作業の喪失を意味する。派手なエフェクトより「落ちにくい・壊れても即座に画面へ戻れる」を最優先にする。
+   - 悪意ある・不具合のあるクライアントからの要求（巨大すぎるバッファ、不正な領域指定、応答なしの ping）を境界で拒否し、1つのクライアントの異常で本体が道連れにならないようにする。
+2. **既存の Wayland エコシステムに乗る（互換性・非独自プロトコル）**
+   - 外部バー・ランチャー・IME・クリップボードツールを動かすため、標準（core / stable / staging）および広く使われる `wlr-protocols` に準拠する。**独自の Wayland プロトコルは作らない**。
+   - 独自性はすべて「配置・物理・カメラ・描画・操作モード」というコンポジター内部の設計とキーバインドで表現する。
+3. **誰でも開発・検証できる場を第一級にする（nested と自動テスト）**
+   - 他人に実機の TTY やサブ機を要求しない。開発・デバッグ・CI の基本環境を **nested バックエンド**（既存の Wayland セッション内に1ウィンドウ開く）に置く。
+   - tty バックエンド（実機 DRM/KMS）はその上位の薄い実装として保ち、OS 固有・ドライバ固有の差異を隔離する。
+4. **配布物として完結する（標準的な配置・設定・手順）**
+   - 設定ファイル、セッションファイル（`.desktop`）、ドキュメント、ライセンス表示を揃え、ディスプレイマネージャーから選べて自分の環境に戻れる状態を作る。
+
+### 1.2 確定要件と仮定
+
+| 項目 | 方針 | 状態 |
+| --- | --- | --- |
+| 自前化・依存 | コンポジターを本体から作る。wlroots も Smithay も使わない | `[確定]` |
+| 公開範囲 | GitHub で公開し、誰でも使える WM を目指す | `[確定]` |
+| WM の性格 | タイリング主体。バネ物理・シェーダー・空間表現・自作タイル・モード操作の5つを実装する | `[確定]` |
+| 主要ターゲット | Linux の Mesa 系 GPU（最初は AMD Radeon を実機で検証し、Intel も Mesa 経路で対象とする） | `[確定]` / 範囲拡大 |
+| 非初期対象 | NVIDIA（プロプライエタリドライバの dmabuf/EGL 差異は初期スコープ外）、マルチ GPU、HDR | `[確定]`（初期は除外し README に明記） |
+| 言語・描画 API | Odin ＋ OpenGL ES 3（GLSL ES 3.00） | `[仮定]` |
+| ライセンス | MIT（第三者コード・XML の表示は保持。GPL-3.0 実装のコード・翻訳の流用はしない） | `[確定]` |
+| 仮称 | プロジェクト名・バイナリ名は暫定的に `tessera` とする（公開時に確定する） | 暫定 |
+
+### 1.3 借りるものと自前で書くもの
+
+開発コストは独自の見た目より、周辺のシステム統合とプロトコル互換に吸われがちである。
+「OS・カーネル・IPC の配管は借りるが、上位の振る舞いは任せない」という線引きを守る。
+
+| 土台（借りるライブラリ） | 借りる範囲 | 自前で書く範囲 |
+| --- | --- | --- |
+| `libwayland-server` ＋ XML（`wayland-protocols` / `wlr-protocols`） | ソケット管理、`wl_client` / `wl_resource` の ID・バージョン管理、リクエストのデコードとコールバック、イベント送信、fd 受け渡し、内蔵 `wl_shm`（`wl_display_init_shm`） | global の公開、`wl_surface` の状態機械、xdg-shell、seat、clipboard、layer-shell、IME のリクエスト処理、フォーカス・配置・スタッキング全般 |
+| `libdrm`・`gbm`・`EGL`・`GLESv2` | atomic modesetting、スワップバッファ、GL コンテキスト、dmabuf のインポート | レンダラ（2 パス合成・シェーダー・カメラ）、テクスチャの寿命管理、バッファ release のタイミング |
+| `libinput`・`libxkbcommon`・`libseat` | 入力デバイスの列挙とイベント、キーマップ状態機械、TTY セッションと DRM/input ノードの権限取得 | フォーカスルーティング、キーバインド、モード操作、ポインタグラブ |
+
+ビルド時のライブラリ・ヘッダー探索は `pkg-config`（`libdrm`, `gbm`, `egl`, `glesv2`, `libinput`, `xkbcommon`, `libseat` 等）を使い、ディストロごとのインクルードパスや `.so` の場所をソースへハードコードしない。
+
+### 1.4 ライセンスと第三者素材の扱い
+
+- 自身のコードは MIT。将来の選択肢として MIT / Apache-2.0 デュアルも残せるが、初版はシンプルに MIT にする。
+- `protocols/` に同梱・コピーするプロトコル XML は MIT 等の著作権表示を伴うため、元のヘッダーを消さず、`THIRD_PARTY_NOTICES` にも一覧を記載する（`wayland-protocols`, `wlr-protocols`）。
+- GPL-3.0 のプロジェクト（例: `LieraOS/odin-compositor`、niri）のコードは複製・移植・翻訳しない。公開ドキュメント上の設計思想と障害の類型のみ参考にし、コード解釈の確認は MIT の Weston / TinyWL 等で行う。
+- 外部クライアント（`foot`, `waybar` 等）を実行してテストするだけでは配布物のライセンスに影響しない。テスト用のスクリプトやドキュメントで名前を出す場合も事実にとどめる。
+
+---
+
+## 2. 全体構成とメインループ・物理
+
+### 2.1 層構成
+
+WM コアと物理・配置は GL やシステムライブラリに依存しない純粋な Odin のロジックとして切り離す。
+これが nested と tty の切り替え、将来の言語・描画 API 変更、単体テストのしやすさを担保する。
+
+```text
++-----------------------------------------------------------------------+
+| 1. WM コア層（純粋 Odin）                                              |
+|    コンテナツリー・配置ポリシー・フォーカス・モード状態機械・設定モデル    |
++-----------------------------------------------------------------------+
+| 2. 空間・物理層（純粋 Odin）                                           |
+|    カメラ（中心・ズーム・行列変換）・スプリング群・ヒットテスト           |
++-----------------------------------------------------------------------+
+| 3. シーン＆レンダラ層                                                  |
+|    描画ノード順・GLES3・2 パスシェーダー・テクスチャと wl_buffer の寿命   |
++-----------------------------------------------------------------------+
+| 4. バックエンド層（共通インターフェースで切り替え）                      |
+|    nested（libwayland-client + xdg-shell、開発・CI の主戦場）           |
+|    tty（libseat + libdrm atomic + GBM + libinput、実機実行用）           |
++-----------------------------------------------------------------------+
+| 土台 C シム（pkg-config で検出）                                        |
+| libwayland-server / libdrm / gbm / EGL / libinput / xkbcommon / libseat |
++-----------------------------------------------------------------------+
+```
+
+### 2.2 メインループと時計
+
+- **単一スレッド・イベント駆動**: `wl_display_get_event_loop` の epoll 系イベントループを基軸に、Wayland ソケット、DRM の page-flip 完了、libinput、スプリング用タイマーを集約する。
+- **シグナルは直接処理しない**: `SIGTERM` / `SIGINT` / `SIGHUP`（設定リロード用）は self-pipe でイベントループに流し、ハンドラ内で GL やライブラリの解放処理を呼ばない。`SIGUSR1` 等の使い道は後で割り当てる。
+- **論理配置は即決、描画だけ補間**: タイルツリーの論理矩形（logical rect）は入力の瞬間に確定する。スプリングは見た目の矩形（visual rect）だけを動かす。これによりアニメーション中の追加の配置操作でも状態が破綻しない。
+- **アニメーションの時計**: `wl_surface.frame` はクライアントへの「次の描画の合図」であってアニメーションのクロックにしない。時計は `clock_gettime(CLOCK_MONOTONIC)` の経過時間から取る。
+- **ヒットテスト**: ポインタやクリック判定は「現在の見た目の矩形＋カメラ逆行列」を使う。見た目と操作位置のズレを防ぐため、座標変換は一箇所の行列に集約する。
+
+### 2.3 バネモデル
+
+パラメータは剛性 `stiffness`（k）と減衰 `damping`（c）を持ち、減衰比 ζ = c / (2√k) が 0.7〜0.9 になるよう揃えて、位置・サイズ・カメラがバラバラに跳ねないようにする。数値感覚の参考に niri の公開 Wiki の考え方（減衰比・剛性）は使うが、コードは写さない。
+
+```odin
+// Odin — 半陰的オイラー法で 1 ステップ進める
+Spring :: struct {
+    x, v:               f32, // 現在値・速度（位置・幅・高さごとに独立）
+    target:             f32, // 論理レイアウトが決めた目標値
+    stiffness, damping: f32, // k, c
+}
+
+spring_step :: proc(s: ^Spring, dt: f32) {
+    force := s.stiffness * (s.target - s.x) - s.damping * s.v
+    s.v += force * dt
+    s.x += s.v * dt
+}
+// フレーム間の経過時間は 1/240 秒以下の固定刻みに分割して回し、
+// フレーム落ちの際の発散を防ぐ。
+```
+
+---
+
+## 3. 状態管理・バッファ・設定の鉄則
+
+### 3.1 サーフェスとバッファのルール
+
+自前コンポジターの障害の大半は WM のセンスではなく、状態遷移とバッファ寿命の扱いで起きる。以下を不変条件として設計に組み込む。
+
+| テーマ | 守るルール |
+| --- | --- |
+| ロール（Role）の一意性 | サーフェスは初期はロール未定。初回 commit で `xdg_toplevel` / `xdg_popup` / layer / subsurface 等のどれか1つに確定する。ロール未定のままバッファ付き commit が来たら表示を保留し、既存のロールと異なるロールの要求はプロトコルエラーにする |
+| Pending → Current | `attach` / `damage` / `offset` / `set_buffer_scale` 等は pending 状態に入り、`wl_surface.commit` で初めて current へアトミックに反映する。途中状態でテクスチャを差し替えない |
+| configure / ack_configure | xdg_surface のサイズ変更は configure で希望値を送り、クライアントの `ack_configure(serial)` を経た commit のバッファサイズで確定する。最初の configure の ack が来るまで map しない |
+| バッファ release | テクスチャとして GPU から参照している間は `wl_buffer.release` を送らない。GPU がそのバッファの参照を終えてから release する。クライアントには複数バッファで描き続けてもらう |
+| SHM の SIGBUS 対策 | クライアント側が共有メモリを縮小すると読み込み時に SIGBUS で本体が死ぬ。`wl_shm_buffer_begin_access` / `wl_shm_buffer_end_access` で囲み、アドレス取得の成否を必ず確認する |
+| 入力検証と DoS 防止 | `width` / `height` が 0 以下や巨大値（例: 16384px 超）、`offset` がバッファ外、`wl_region` の過剰な矩形数などの異常値はプロトコルエラーまたはクリップで拒否する。信用できるのは正規クライアントの正常操作だけではない前提で書く |
+| Odin の EGL / GL | `egl.BindAPI(egl.OPENGL_ES_API)` を明示してからコンテキストを作る。関数ロードは `vendor:OpenGL` の `load_gles_up_to`、行列は `core:math/linalg`（`glsl` サブパッケージ）を使う |
+| dmabuf の初期範囲 | `eglCreateImageKHR`（`EGL_LINUX_DMA_BUF_EXT`）→ `glEGLImageTargetTexture2DOES` で取り込む。初期は XRGB8888 / ARGB8888・単一プレーン・LINEAR 修飾子のみに絞り、未対応の修飾子はプロトコル仕様の failed を返す |
+
+テクスチャは `TextureHandle` で抽象化し、SHM（RAM のピクセルをアップロードする 2D テクスチャ）と dmabuf（EGLImage 由来のテクスチャ）を同じシェーダーで扱う。
+dmabuf が動かない環境や未対応フォーマットでも、SHM 経路だけでコンポジター全体が機能する状態を維持する（公開後のトラブルシューティング用フォールバックになる）。
+
+### 3.2 設定ファイルと配布物の約束
+
+公開ソフトとして「壊れた設定で画面が立ち上がらない」「アップデートで設定が消える」を避けるため、以下を仕様として固定する。
+
+- **フォーマットは TOML に決定**する（選択肢比較はここで終了）。
+- **XDG Base Directory に従う**: 読み込み順は `$XDG_CONFIG_HOME/tessera/config.toml`（未設定なら `~/.config/tessera/config.toml`）→ システム既定値 `/etc/xdg/tessera/config.toml` → バイナリ内蔵のデフォルト設定。
+- **ライブリロード（安全優先）**: 設定ファイルの変更（またはキーバインドでの手動リロード）で再読み込みする。パースエラーや不正値（存在しないキー名、負のギャップ幅など）がある場合は、**実行中の設定を維持したまま、どの行が悪いかをログと通知（`notify-send` 経由等の外部手段）に出す**。再起動はさせない。
+- **ディスプレイマネージャー対応**: インストール時に `/usr/share/wayland-sessions/tessera.desktop` を配置し、GDM / SDDM / greetd 等のログイン画面から他のセッション同様に選べるようにする。セッション起動スクリプトはログ保存・ulimit 設定・環境変数初期化を行ってから本体を `exec` する。
+- **クラッシュ時の復旧**: tty 起動時に異常終了しても元の表示マネージャーに戻れるよう、クラッシュハンドラまたはラッパースクリプトで端末状態の復旧とスタックトレースのログ出力を行う。
+
+---
+
+## 4. バックエンドと実機運用
+
+バックエンドは共通の操作（初期化、出力矩形の取得、フレーム予約、最終合成結果の提示、画面↔ウィンドウ座標変換）を持つインターフェースとし、**nested を開発・CI の第一級環境、tty を実機実行環境**として並行開発する。
+
+### 4.1 nested バックエンド（開発・テストの主戦場）
+
+既存の Wayland セッション（GNOME / KDE / Sway 等）の中に `libwayland-client` で1つのウィンドウを開き、それを自分の output として描く。
+ユーザーが常用している環境をログアウトせずに本体の動作を確認できるため、バグレポートの再現手順や貢献者の開発環境として重要な位置づけにする。
+
+- 子サーフェスへの入力は、親ウィンドウ上の pointer 座標をカメラ・ビューポート変換して流し込む。
+- 子サーフェスの input region / opaque region の扱いを正しく実装する（マウス操作の検証が nested で完結するため）。
+- CI では headless な Wayland セッション（例: Weston の headless バックエンドを親にする方法等）を使い、ソケットの起動と基本プロトコルの往復を自動テストで回す（導入は M1 以降の CI 整備タスクとして扱い、本書では実装済みとはしない）。
+
+### 4.2 tty バックエンド（実機・TTY 直接起動）
+
+- **セッション・権限**: `libseat`（logind または seatd バックエンド）で DRM master と input デバイスの fd を取得し、VT の activate / pause に応じてデバイスを開閉する。
+- **画面出力**: `libdrm` の atomic modesetting で CRTC・コネクタ・プレーンを設定し、`gbm` のスワップバッファに対して EGL を初期化する。
+- **入力**: `libinput` のイベントを `xkbcommon` の状態機械へ通し、修飾キー状態と一緒にクライアントへ送る。
+
+evdev のキーコードを Wayland の `wl_keyboard.key` へ渡す際は **+8** する（X11 互換の歴史的約束）。
+コンポジターのキーバインド判定は xkbcommon で keysym へ変換したものを使い、一致したキーはクライアントへ転送しない（ただしクライアントが grab している場合の扱いは xkbcommon / プロトコル仕様に従う）。
+
+### 4.3 黒画面・復帰不能を防ぐ対策
+
+tty モードで利用者の PC が操作不能になるのが公開 WM の最大の恐怖であるため、次を設計要件にする。
+
+1. **libseat の有効化待ち**: シートが active になる前に KMS/GBM を開始しない。VT 切替で pause（disabled）を受けたら即座に DRM/input デバイスを解放し、復帰時に modeset を張り直す。
+2. **ページフリップの再提示**: 現在表示中のフレームバッファは次の提示が完了するまで release せず保持する。page-flip が失敗した場合は前のバッファで再提示を試み、黒いまま停止しないようにする。
+3. **最初はフルフレーム再描画**: 損傷矩形（damage tracking）と buffer age の追跡は描画欠けの温床なので、安定するまでは画面全体を毎回描く。負荷が問題になった段階で計測してから最適化を入れる。
+4. **確実なクリーンアップ**: 終了シグナルや WM の終了コマンドで、入力デバイス → GBM/EGL → libseat の順に畳んでから TTY を開放する。libseat を閉じることで DRM master 権限が元のセッションへ返る。
+
+---
+
+## 5. プロトコル計画と地雷対策
+
+### 5.1 実装優先順位
+
+| 段階 | 実装するプロトコル | これができると何が動くか |
+| --- | --- | --- |
+| **P0** 最小表示 | `wl_compositor` / `wl_surface` / `wl_output` / `wl_seat` / `wl_shm`、`xdg_wm_base`（`xdg_surface` / `xdg_toplevel` / `xdg_popup` / `xdg_positioner`）、`xdg-decoration-unstable-v1` | `foot` 等の端末が窓として開き、キー入力できる。装飾はクライアント側（CSD/SSD 交渉）に任せ、タイトルバー自作を先送りする |
+| **P1** 日常の最低ライン | `wl_subsurface` / `wl_subcompositor`、`wl_data_device`（コピペ・DND）、`primary-selection`、`zwlr_layer_shell_v1`（wlr-protocols）、`xdg_activation_v1` | 壁紙・パネル（swaybg / waybar）・ランチャー（fuzzel）が既存のまま動く |
+| **P2** 日本語と GPU 効率 | `text-input-v3` ＋ `input-method-v2`（仕様書で正確なインターフェース名を確認）、`zwp_linux_dmabuf_v1` | `fcitx5` 等で日本語入力ができる。dmabuf でアプリの画面を零コピーで合成できる |
+| **P3** 快適性・発展 | `ext-session-lock-v1`（ロック画面）、`wp_presentation-time`、HiDPI（スケール対応）、`xdg-shell` の関連機能の不足分 | 安全な画面ロック・外部ロック画面ツールの動作、フレーム時刻通知、高 DPI 環境への対応 |
+
+初期の動作確認セットは **`weston-info`（global 確認）・`foot`（端末）・`fuzzel`（layer-shell / positioner）・`fcitx5`（IME）** の4つに固定し、どの段階の回帰でもこの4本で確認する。
+
+### 5.2 必須の地雷対策
+
+1. **ping / pong の生存確認**: コンポジターは `xdg_wm_base.ping` を送り、一定時間（例: 5秒）で `pong` が返らないクライアントを応答なしとして扱う。サーバー側が無限に待たないようにする。
+2. **positioner の完全実装**: `xdg_positioner` の anchor / gravity / offset / `constraint_adjustment` を実装しないとメニューが画面外へ出る。座標計算は純粋関数にして単体テスト（`odin test`）で検証する。
+3. **シリアルの一元発行**: 入力イベントやフォーカス変更のシリアルは `wl_display_next_serial` で払い出し、独自カウンタを作らない（フォーカス直後の resize 要求の順序検証が壊れるため）。
+4. **layer-shell の exclusive zone**: パネルが予約した領域をタイル配置の作業領域（usable area）から差し引く。ランチャーの `keyboard_interactive` 要求に従ってキーボードフォーカスを渡す。
+5. **クライアント単位のエラー分離**: プロトコル違反は `wl_resource_post_error` でそのクライアントの接続にだけ返す。`wl_client` 切断時の destroy リスナーで、所有サーフェス・バッファ参照・ポインタ/キーボードグラブ・フォーカス参照を確実に解放する（ダングリングポインタ対策として、WM 側は `wl_surface` やクライアントデータの生ポインタを直接抱え込みすぎない）。
+
+---
+
+## 6. 独自性5つの柱
+
+どの機能も WM の配置コードへ直接埋め込まず、共通の骨格（コンテナツリー・カメラ・スプリング・2 パス合成・モード状態機械）に乗せる。
+見た目の独自性は設定で有効・無効を選べるようにし、好みや性能が合わない利用者でも普通のタイリング WM として使えるようにする（公開 WM として重要）。
+
+| 柱 | 設計の芯 | 実装の段階と注意 |
+| --- | --- | --- |
+| **1. バネ物理** | 論理矩形は即決、見た目の矩形だけをスプリングで補間。ワークスペース切替や隣窓の押し出しも同じパラメータで動かす | M2 で導入。初期は位置に強めのバネ、サイズ変更は控えめな補間にして文字の歪みを抑える。設定で強さを変えられるようにする |
+| **2. シェーダー** | 窓ごとに一度オフスクリーン FBO へ描き、そのテクスチャをフラグメントシェーダーで変形・開閉・ブラーして画面へ合成する（2 パス） | M5 で本格化。M2 から「変形なしの通常 blit」1本を通しておき、効果を差し替え可能にする。ブラーは負荷が高いので既定では弱く（または無効）にする |
+| **3. 空間表現** | カメラ（中心座標・ズーム）を独立した状態として持ち、俯瞰モードではカメラが引いてワークスペースを一望する | M5。座標変換をワールド↔画面の行列1つに集約し、ヒットテストも必ず逆行列を通す |
+| **4. 自作タイルルール** | BSP・マスター/スタック・グリッド等を共通のコンテナ木で表し、配置を純粋関数 `compute_layout(tree, usable_rect)` として書く | M2 で1種類（マスター/スタック または BSP）→ M5 で追加。IO や GL に依存させず `odin test` で網羅的に検証する |
+| **5. モード操作** | `通常`・`移動/リサイズ`・`俯瞰`・`レイアウト編集` をモード状態機械で切り替える | M2 で通常＋移動モードから開始。モードごとに枠線色やシェーダー効果を連動させ、「今どのモードか」を視覚的に示す |
+
+---
+
+## 7. ロードマップと公開リポジトリ構成
+
+### 7.1 ロードマップ（完了条件ベース）
+
+| マイルストーン | やること | 完了の目安 |
+| --- | --- | --- |
+| **M0** 環境とスパイク | MIT `LICENSE` 配置。最小の C シム＋Odin から `wl_display_create` と `wl_compositor` / `wl_output` の global を公開する | 既存の `weston-info` が自分のサーバーに接続し、出力解像度を読める |
+| **M1** 最小の1枚（nested） | nested バックエンドで EGL/GLES3 を初期化。P0 プロトコル（xdg-shell・seat・shm）と configure/ack を実装 | `foot` が nested ウィンドウの中で1枚開き、文字入力と終了ができる |
+| **M2** タイリングとバネ | コンテナツリー・配置純粋関数・フォーカス管理・モード状態機械（通常＋移動）・スプリング | 複数の `foot` が分割配置され、フォーカス移動やリサイズが滑らかに動く。配置関数の単体テストが通る |
+| **M3** 日常の最低ライン | P1・P2 プロトコル（layer-shell、popup、subsurface、コピペ、IME）と TOML 設定（XDG・ライブリロード） | `swaybg` / `waybar` / `fuzzel` が動き、`fcitx5` で日本語入力とコピペができる。設定ミスで落ちない |
+| **M4** tty 実機・dmabuf・公開準備 | libseat・DRM atomic・GBM・libinput の tty バックエンド、dmabuf、`.desktop` ファイル、README（英日）・CONTRIBUTING・THIRD_PARTY_NOTICES・インストール手順 | Mesa（AMD）実機の tty から使え、VT 切替・終了・異常終了で元の画面に戻る。第三者が README 通りにビルドできる |
+| **M5** 独自性の本実装 | 2 パスシェーダー、空間カメラと俯瞰、複数タイルルール、モード操作の統合 | 5 つの独自性が設定で切り替え可能な形で動き、効果をすべて切れば素直なタイリング WM として使える |
+
+### 7.2 公開用リポジトリ構成（最小）
+
+```text
+tessera/                              # 仮称（公開時にリポジトリ名を確定する）
+├── README.md                      # 英語を基本とし、特徴・対応環境・制限・ビルド方法・設定例を記載
+├── README.ja.md                   # 日本語版 README
+├── DESIGN.md                      # 本設計書（Git 管理の正本）
+├── LICENSE                        # MIT
+├── THIRD_PARTY_NOTICES            # 同梱・生成に使う XML 等の第三者著作権表示
+├── CONTRIBUTING.md                # 開発環境（nested）、テスト方法、PR の方針、GPL コード流用禁止のルール
+├── .gitignore                     # ビルド生成物・生成コード等を除外
+├── build.sh                       # pkg-config 検出 → XML から C コード生成 → C シム静的リンク → odin build
+├── assets/
+│   └── tessera.desktop               # /usr/share/wayland-sessions/ へインストールするセッションファイル
+├── examples/
+│   └── config.toml                # コメント付きのサンプル設定（ユーザーの初期設定の元にもする）
+├── protocols/                     # wayland-protocols / wlr-protocols の XML（著作権ヘッダー保持）
+├── c_shim/                        # libseat/libdrm 等の薄い C ブリッジ
+├── src/
+│   ├── main.odin                  # 起動引数（--config, --backend 等）・イベントループ
+│   ├── config/                    # TOML 読み込み・検証・デフォルト退避（純粋ロジック中心）
+│   ├── protocol/                  # global 実装と生成された Odin バインディング（gen/ は .gitignore 対象でも可）
+│   ├── wm/                        # コンテナツリー・配置純粋関数・モード状態機械（GL 非依存）
+│   ├── anim/                      # スプリング・イージング（純粋 Odin）
+│   ├── scene/                     # 描画ノード・カメラ・ヒットテスト
+│   ├── render/                    # GLES3・テクスチャ・バッファ寿命・shaders/
+│   └── backend/                   # backend.odin / nested.odin / tty/（kms, gbm, seat, input）
+└── tests/
+    ├── unit/                      # 配置・スプリング・positioner・設定パースの odin test
+    └── clients/                   # プロトコルの正常系・異常系を叩く自作テストクライアント
+```
+
+ビルドの流れ:
+1. `wayland-scanner` で各 XML の server-header と private-code を生成し、ネスト用に必要な client-header / private-code も生成する。
+2. C シム側で Wayland インターフェースのディスパッチ（リクエスト関数テーブル）を受け持ち、Odin 側へは C ABI のブリッジ関数として公開する（Odin 側で関数ポインタ表を直接組むより型の齟齬が起きにくい）。
+3. C シムと生成 C を `clang` でコンパイルして `libshim.a` にまとめ、Odin から `foreign import` でシステムライブラリと一緒にリンクする。
+
+依存パッケージの例（`pkg-config` 名は共通、パッケージ名はディストロごとに README に書き分ける）:
+
+```bash
+# Arch Linux の例（他のディストロ向けは同等の開発パッケージを案内する）
+sudo pacman -S --needed base-devel clang pkgconf wayland wayland-protocols \
+  libdrm mesa libinput libxkbcommon libseat systemd-libs
+
+# wlr-protocols（layer-shell の XML）は extra/AUR または公式リポジトリから取得する
+# Odin は公式配布または信頼できるパッケージで導入する（同名の別パッケージに注意）
+
+# 動作確認用の外部クライアント（実行するだけなら MIT 公開の障害にならない）
+sudo pacman -S --needed foot weston swaybg fuzzel fcitx5 fcitx5-im waybar
+```
+
+---
+
+## 8. 未解決事項・公開後の課題・正典
+
+### 8.1 残っている仮定と課題
+
+- **Odin・GLES3 は仮決め**: WM コア・配置・物理・positioner 計算を純粋な Odin ロジックに保っているため、途中で言語や描画 API を変えても WM の中核は移植できる。
+- **`libwayland-server` の担当範囲**: 内蔵で提供されるのは主に `wl_shm` とメッセージング基盤であり、データデバイスや xdg-shell は自前で書く想定。実装時に global を登録しながら仕様と突き合わせる。
+- **dmabuf の GPU・ドライバ差**: 実機（AMD/Intel）でどのフォーマット・modifier 組み合わせが EGLImage として作れるかは実機確認が必要。読めない組み合わせは初期は拒否し、SHM にフォールバックする設計とする。NVIDIA は初期対象外とし README に明記する。
+- **マルチモニター・HiDPI の仕様**: モニターごとの output 管理、スケールの異なるモニター間の移動、`wl_surface` の fractional scale 対応は M4〜P3 の課題として残す。最初の M1〜M3 は単一出力で作る。
+- **XWayland の扱い**: 公開後に「Steam や古いアプリが動かない」という要望が最も出やすい。初期は対象外としつつ、内部の `wl_surface` / seat 実装が XWayland のサーバー管理（rootless 窓の xdg_toplevel 相当マッピング）を阻害しないよう依存を分けておく。対応は v1 以降のロードマップで検討する。
+- **画面共有（XDG Desktop Portal / PipeWire）**: OBS やブラウザの画面共有には `xdg-desktop-portal` 対応（screencopy 系プロトコル）が必要になる。日常使いの公開 WM では後々重要になるため、P3 以降の候補として記録する。
+
+### 8.2 次の一手
+
+1. リポジトリを初期化し、MIT `LICENSE` と `THIRD_PARTY_NOTICES` を置く。`DESIGN.md` を本書でコミットする。
+2. **M0 スパイク**: `wl_display_create`・`wl_display_add_socket_auto`・`wl_display_init_shm` を呼び、`wl_compositor` と `wl_output` の global だけ公開して `weston-info` が通ることを確認する。
+3. nested 用の最小 GL ウィンドウを開き、`xdg_wm_base` の ping と configure を通して `foot` 1枚（M1）を出す。
+
+### 8.3 正典・参考文献
+
+仕様の細部で迷ったら、ブログ記事や既存実装のコードより一次資料を優先する。
+
+- [wayland.app — All Wayland Protocols](https://wayland.app/protocols/): リクエスト順序・エラー条件・バージョン差の正典。
+- [Wayland Documentation — Appendix C: Server API](https://wayland.freedesktop.org/docs/html/apc.html): `libwayland-server` の公式リファレンス。`wl_shm_buffer_begin_access` 等。
+- [The Wayland Protocol (Wayland Book)](https://wayland-book.com/): global・リソース・シリアル等の仕組みの解説。
+- [Linux Kernel Documentation — KMS](https://docs.kernel.org/gpu/drm-kms.html): DRM atomic modesetting と座標・フォーマットの仕様。
+- [Odin vendor library](https://pkg.odin-lang.org/vendor/) / [core:math/linalg](https://pkg.odin-lang.org/core/math/linalg/): `vendor:egl`・`vendor:OpenGL`・行列計算の公式 API。
+- [Wayland XML 配布元](https://gitlab.freedesktop.org/wayland/wayland-protocols) / [wlr-protocols](https://gitlab.freedesktop.org/wlroots/wlr-protocols): 同梱 XML のライセンス（MIT）と更新元。
+- [Weston](https://gitlab.freedesktop.org/mesa/weston) (MIT) / TinyWL (wlroots リポジトリ内, MIT): プロトコル解釈をコードで確かめる際の参考。仕様理解の補助にとどめる。
+- [LieraOS/odin-compositor](https://github.com/LieraOS/odin-compositor) / [niri](https://github.com/niri-wm/niri)（ともに GPL-3.0）: 空間表現やバネ設計の**構想のみ**参考。コード・翻訳の流用はしない。

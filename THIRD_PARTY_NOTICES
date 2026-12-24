@@ -1,0 +1,23 @@
+tessera uses or links against the following third-party libraries and standards.
+Each library remains under its own license; no source code from GPL-licensed
+compositors (such as LieraOS/odin-compositor or niri) is copied or translated.
+
+1. libwayland-server (Wayland)
+   License: MIT
+   Copyright (c) 2008-2011 Kristian Høgsberg, and other contributors.
+
+2. wayland-protocols / wlr-protocols XML files (when added in later milestones)
+   License: MIT
+   Copyright holders and full license notices are preserved in the XML file
+   headers under protocols/ and in the upstream repositories:
+   - https://gitlab.freedesktop.org/wayland/wayland-protocols
+   - https://gitlab.freedesktop.org/wlroots/wlr-protocols
+
+3. C system libraries linked dynamically at runtime
+   - libdrm (MIT)
+   - Mesa (libgbm, EGL, OpenGL ES) (MIT)
+   - libinput (MIT)
+   - libxkbcommon (MIT / X11)
+   - libseat (MIT)
+   These libraries are used as external system dependencies and are not
+   statically bundled into the tessera source tree.

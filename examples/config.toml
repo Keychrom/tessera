@@ -1,0 +1,33 @@
+# tessera 設定ファイル例（設計案。パーサーは M3 で実装予定）
+# 配置先: ~/.config/tessera/config.toml
+
+[general]
+# 隙間とマスター領域の幅比率
+gap = 8
+master_ratio = 0.55
+layout = "master_stack"   # "master_stack" | "monocle"（将来: "bsp", "grid"）
+
+[animation]
+enabled = true
+# 減衰比 0.7〜0.9 あたりで位置とサイズの動きが揃う
+stiffness = 220.0
+damping = 26.0
+
+[visual]
+# 独自性の演出は好みで切り替えられるようにする
+shaders_enabled = false
+blur_enabled = false
+spatial_camera_enabled = false
+
+[modifier]
+# Mod キー（1=Shift, 4=Ctrl, 8=Alt, 64=Super のビットマスクではなく設定では名前で指定）
+key = "Super"
+
+[[bindings]]
+keys = "Super+Return"
+action = "spawn"
+value = "foot"
+
+[[bindings]]
+keys = "Super+q"
+action = "close_focused"
