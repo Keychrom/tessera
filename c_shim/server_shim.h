@@ -71,6 +71,17 @@ void ts_cursor_set_change_cb(ts_server *s,
 uint64_t ts_cursor_get_state(ts_server *s, int32_t *out_hx, int32_t *out_hy);
 int ts_cursor_set_count(ts_server *s);
 int ts_surface_role(ts_server *s, uint64_t surface_id);
+void ts_session_lock_set_change_cb(ts_server *s, void (*cb)(void *user, int locked), void *user);
+int ts_session_lock_is_locked(ts_server *s);
+int ts_session_lock_completed_count(ts_server *s);
+void ts_session_lock_after_present(ts_server *s);
+void ts_dnd_set_change_cb(ts_server *s, void (*cb)(void *user, int active, uint64_t icon_surf_id), void *user);
+int ts_dnd_is_active(ts_server *s);
+uint64_t ts_dnd_get_icon(ts_server *s, int32_t *out_x, int32_t *out_y);
+int ts_dnd_completed_count(ts_server *s);
+int ts_dnd_drop_count(ts_server *s);
+int ts_dnd_cancel_count(ts_server *s);
+void ts_data_device_cancel_dnd(ts_server *s);
 void ts_server_set_activate_cb(ts_server *s, void (*cb)(void *user, uint64_t surface_id), void *user);
 int ts_activation_issued_count(ts_server *s);
 int ts_activation_accepted_count(ts_server *s);

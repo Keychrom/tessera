@@ -191,5 +191,16 @@ foreign shim_lib {
     ts_activation_accepted_count :: proc(s: rawptr) -> c.int ---
     ts_activation_ignored_count :: proc(s: rawptr) -> c.int ---
     ts_positioner_compute :: proc(size_wh: [^]i32, anchor_xywh: [^]i32, anchor: u32, gravity: u32, adj: u32, offset_x: i32, offset_y: i32, parent_w: i32, parent_h: i32, out_x: ^i32, out_y: ^i32, out_w: ^i32, out_h: ^i32) -> c.int ---
+    ts_session_lock_set_change_cb :: proc(s: rawptr, cb: proc "c" (user: rawptr, locked: c.int), user: rawptr) ---
+    ts_session_lock_is_locked :: proc(s: rawptr) -> c.int ---
+    ts_session_lock_completed_count :: proc(s: rawptr) -> c.int ---
+    ts_dnd_set_change_cb :: proc(s: rawptr, cb: proc "c" (user: rawptr, active: c.int, icon_surf_id: u64), user: rawptr) ---
+    ts_dnd_is_active :: proc(s: rawptr) -> c.int ---
+    ts_dnd_get_icon :: proc(s: rawptr, out_x, out_y: ^i32) -> u64 ---
+    ts_dnd_completed_count :: proc(s: rawptr) -> c.int ---
+    ts_dnd_drop_count :: proc(s: rawptr) -> c.int ---
+    ts_dnd_cancel_count :: proc(s: rawptr) -> c.int ---
+    ts_data_device_cancel_dnd :: proc(s: rawptr) ---
+    ts_keyboard_send_key_direct :: proc(s: rawptr, key: u32, state: u32, time_ms: u32) ---
 }
 

@@ -6,8 +6,9 @@
 - ライセンス: **MIT**
 - 言語・描画: **Odin** ＋ **OpenGL ES 3（GLSL ES 3.00）**（C シム最小限併用）
 - 設計の正本: [`DESIGN.md`](./DESIGN.md)
+- 貢献ガイド（英語）: [`CONTRIBUTING.md`](./CONTRIBUTING.md)
 
-> **Status: M7（サーバーサイドカーソル・`xdg_activation_v1`・TTY セッション／インストール整備）＋ M6（`zwp_linux_dmabuf_v1` dmabuf 取り込み）＋ M5（2パス FBO シェーダー・空間カメラ Overview・Layout_Edit・Grid）＋ M4（TTY バックエンド実装・ビルド／診断確認済み、実機未検証）＋ Waybar・Quickshell 対応 — まだ開発初期**
+> **Status: M8（`ext_session_lock_v1` セッションロック・`wl_data_device` ドラッグ＆ドロップ・公開貢献規程 `CONTRIBUTING.md`）＋ M7（サーバーサイドカーソル・`xdg_activation_v1`・TTY セッション／インストール整備）＋ M6（`zwp_linux_dmabuf_v1` dmabuf 取り込み）＋ M5（2パス FBO シェーダー・空間カメラ Overview・Layout_Edit・Grid）＋ M4（TTY バックエンド実装・ビルド／診断確認済み、実機未検証）＋ Waybar・Quickshell 対応 — まだ開発初期**
 > 既存の Wayland セッション内に `tessera` の窓を開き、その中で複数の `foot` がマスター／スタック・BSP・モノクルのツリー配置で並び、スプリングによる位置・サイズ補間・モード操作・ポップアップ表示に加えて、TOML 設定ファイルのライブリロード、layer-shell（外部パネル・壁紙）、クリップボードとプライマリセレクションによるコピペ、サブサーフェス合成、`text-input-v3` ＋ `input-method-v2` による fcitx5 日本語入力に加え、M5 の 2 パス FBO シェーダー効果（角丸・ブラー・フェード）、`Alt+V` の空間カメラ Overview（俯瞰）、`Alt+L` の Layout_Edit モード、`Alt+G` の Grid 配置、M6 の `zwp_linux_dmabuf_v1`（v3、LINEAR 修飾子・ARGB8888/XRGB8888）による dmabuf バッファの EGLImage GPU 取り込みに加え、M7 のサーバーサイドカーソル描画（クライアントカーソル面＋内蔵フォールバック矢印）と `xdg_activation_v1` によるフォーカス昇格が動く段階です。**日常の実用環境で使える状態ではありません**。`--backend tty` による TTY 直接起動（libseat + DRM atomic + GBM + libinput）を実装しましたが、開発環境が WSL（実 DRM コネクタ・物理入力なし）のため **実機 TTY 上の動作は未検証**です。dmabuf のタイル化 modifier／マルチプレーン YUV・`wl_drm`・XWayland は未対応です。
 
 ---
@@ -83,6 +84,13 @@ The self-test starts 3 `foot` instances and verifies container-tree leaves and M
 - **Server-side software cursor (`c_shim/cursor_shim.c`)**: `wl_pointer.set_cursor` now enforces surface-role rules (only brand-new `wl_surface` or existing cursor surfaces, `TS_ROLE_CURSOR = 6`; assigning another role posts a fatal `wl_surface` protocol error) and tracks hotspot `(hx, hy)`. Cursor surfaces are committed through their own path, uploaded as premultiplied ARGB textures, and drawn last on screen at `(ptr_x - hx, ptr_y - hy)`. Passing `NULL` (or hovering background / another client without a cursor set) falls back to a built-in 24×24 arrow cursor (`src/scene/cursor_arrow.odin`).
 - **`xdg_activation_v1` v1 (`c_shim/activation_shim.c`)**: vendored `protocols/xdg-activation-v1.xml` (staging interface name `xdg_activation_v1` without `z_`). `get_activation_token` issues 128-bit `/dev/urandom`-backed hex tokens delivered via `done`; `commit` twice or `set_*` after `commit` raises `ALREADY_USED`. `activate` consumes a token once, ignores unknown/consumed tokens non-fatally, and focuses mapped toplevels via the normal compositor focus path (keyboard focus included). Token objects can be destroyed after `done` without invalidating the token.
 - **Session wrapper and installer**: `assets/tessera-session` (`--backend tty` launcher with Wayland desktop env vars) and `scripts/install.sh` (installs `/usr/local/bin/tessera`, `/usr/local/bin/tessera-session`, and `/usr/share/wayland-sessions/tessera.desktop`; supports `PREFIX` / `DESTDIR` / `SESSION_DATADIR`). TTY operation on real hardware is still untested.
+
+### Milestone M8 (`ext_session_lock_v1`, drag-and-drop, `CONTRIBUTING.md`)
+
+- **`ext_session_lock_v1` v1 (`c_shim/session_lock_shim.c`, `protocols/ext-session-lock-v1.xml`)**: vendored staging XML (no `z_` prefix on interface names). `lock()` latches the session immediately: normal toplevels, popups, layer-shell surfaces, IME popups, DND icons, and compositor cursors are excluded from rendering and normal focus. Once the first locked frame is presented (`ts_session_lock_after_present`), the `locked` event is sent. `unlock_and_destroy` (after `locked`) is the only path that clears a confirmed lock; `destroy` after `locked` posts `invalid_destroy`, `unlock_and_destroy` before `locked` posts `invalid_unlock`. If the lock client disconnects after `locked`, the session stays locked (solid-color fallback plus any surviving lock surfaces) and a new client can take over via `lock()`.
+- **Lock surfaces (`TS_ROLE_LOCK = 7`)**: require a roleless surface with no previously attached/committed buffer (`already_constructed`, `role`, `duplicate_output` errors enforced) and send `configure(serial, out_w, out_h)`. Before the first `ack_configure`, committing raises `commit_before_first_ack`; null-buffer commits raise `null_buffer`; wrong dimensions raise `dimensions_mismatch`; unknown ack serials raise `invalid_serial`. Lock surfaces receive keyboard focus and are drawn fullscreen at `(0, 0)`. Keyboard unlock input is routed directly to lock-surface keyboards (`ts_keyboard_send_key_direct`, bypassing IME). Previous keyboard focus is restored on unlock.
+- **`wl_data_device` drag-and-drop (`c_shim/data_shim.c`)**: implements `start_drag` (v1) plus v3 action negotiation (`wl_data_source.set_actions`, `wl_data_offer.set_actions`, `source_actions` / `action` events, `drop` / `dnd_drop_performed` / `dnd_finished` / `finish`). Reused sources (`set_selection` then `start_drag` or vice versa) are rejected with `WL_DATA_DEVICE_ERROR_USED_SOURCE`; icon surfaces with an existing role get `WL_DATA_DEVICE_ERROR_ROLE`; `offer.finish` before drop gets `WL_DATA_OFFER_ERROR_INVALID_FINISH`. DND icon surfaces (`TS_ROLE_DND_ICON = 8`) follow `wl_surface.offset` and draw below the cursor. Leaving the origin or moving between targets sends `leave` / `enter` (with `data_offer` + MIME `offer` + `source_actions` emitted *before* `enter`). Right-click, origin/source destruction, dropping outside any target, or starting session lock cancels the drag with `cancelled`.
+- **Pure policy and tests**: action negotiation and lock visibility/focus rules live in `src/scene/lock_dnd_policy.odin` (tested in `lock_dnd_policy_test.odin`). `CONTRIBUTING.md` documents architecture rules, testing requirements, and an 8-step protocol implementation checklist.
 
 ### Known limitations (updated at M7)
 
@@ -274,6 +282,18 @@ open_fade = true          # 新規窓のフェード＆スケール補間
 
 `tests/m7_client.c` を `cursor`・`roleerr`・`act` の 3 モードで起動します。合成ポインタ移動で `wl_pointer.enter` を発生させて 32×32 クライアントカーソル（hotspot `16,8`、そこにシアン目印）をセットし、描画結果 PPM の hotspot 位置がシアン・周辺がマゼンタであることをピクセル単位で確認します。続けて `roleerr` クライアントが `xdg_toplevel` サーフェスに対して `set_cursor` を呼びプロトコルエラーで拒否されること、5.5 秒後の `NULL` カーソルで内蔵フォールバック矢印へ切り替わり矢印の白塗り・黒輪郭ピクセルが確認できることを検証します。最後に `act` クライアントがトークン発行 → token object 破棄 → `activate` で別窓へキーボードフォーカスが移ること（`accepted=1`）、同じトークンの再利用と未知トークンがどちらも非致命で無視されること（`ignored=2`）を確認して `[self-test] PASS` を出します。画像は `/tmp/m7_1_client_cursor.ppm`・`/tmp/m7_2_fallback_cursor.ppm` に保存されます。
 
+### M8 の自動セルフテスト（セッションロック・ドラッグ＆ドロップ）
+
+```bash
+./build/tessera --socket tessera-m8test --m8-test
+```
+
+`tests/m8_client.c` を `dndsrc`・`dnddst`・`dndbad`・`dndused`・`lock`・`lockcommit`・`locknull` の各モードで起動します。最初に `dndbad`（既に xdg_toplevel ロールを持つ surface を DND アイコンに指定）と `dndused`（`set_selection` で使った source を `start_drag` に再利用）がそれぞれ `ROLE`・`USED_SOURCE` プロトコルエラーで拒否されることを確認します。次に `dndsrc` の赤窓 `(400x300)` と `dnddst` の緑窓 `(360x280)` の 2 窓だけをタイル配置し、赤窓中心への左ボタン押下で `start_drag` を発火させて 64×64 のシアンアイコン（role 8）をカーソル下に描画、`enter` 時の MIME 受領と描画ピクセル（シアン `(0,229,255)` 系）を検証します。左ボタン解放で `drop` → `offer.finish` → `dnd_finished` まで通り `completed=1`・`drops=1` となることを確認します。
+
+続いて `lock` クライアントを起動し、`locked` イベント後に `configure` → `ack_configure` → 全面青 `(16,64,224)`＋`(200..260)` の緑パッチ `(0,255,64)` のロックサーフェスが提示されることを待ちます。ロック画面の PPM（`/tmp/m8_2_lock_screen.ppm`）で全面青・緑パッチ・通常窓が見えなくなっていること（カーソル・通常窓の完全遮断）をピクセル確認し、ロック面へ `KEY_SPACE` を送信してロック面自身のキーボード処理で `unlock_and_destroy` が実行され、`/tmp/m8_3_after_unlock.ppm` で通常窓の赤 `(208,40,40)` が復帰することを検証します。最後に `lockcommit`（初回 `ack_configure` 前 commit）と `locknull`（NULL バッファ commit）が `commit_before_first_ack`／`null_buffer` で拒否されることを確認して `[self-test] PASS` を出します。
+
+公開用の貢献規程（英語）を [`CONTRIBUTING.md`](./CONTRIBUTING.md) に整備しました。アーキテクチャの原則（C シムと Odin の責務分担・サーフェスロール不変・フレームコールバックの保証・セッションロックのセキュリティ不変条件）、ビルド・単体テスト・マイルストーンセルフテスト・スクリプト検証手順、プロトコル追加の 8 ステップ手順、PR チェックリストを記載しています。
+
 ### インストールとセッション起動（M7）
 
 ビルド後に以下でシステムへインストールできます（`DESTDIR` によるパッケージング用ステージング、`PREFIX` の変更に対応）。
@@ -329,5 +349,6 @@ WAYLAND_DISPLAY=tessera-0 quickshell -p /path/to/shell.qml
 | M5 | 2パスシェーダー・空間カメラ Overview・Grid・Layout_Edit の本実装（完了。効果の設定切替対応） |
 | M6 | `zwp_linux_dmabuf_v1`（v3・LINEAR）と EGLImage GPU 取り込み・mmap フォールバック（完了。実機 TTY 上での検証・modifier 拡張は残課題） |
 | M7 | サーバーサイドカーソル（ロール 6・hotspot・フォールバック矢印）・`xdg_activation_v1`・セッションスクリプト／`install.sh`（完了） |
+| M8 | `ext_session_lock_v1` セッションロック（ロール 7・ロック面隔離・死亡時ロック維持）・`wl_data_device` ドラッグ＆ドロップ（ロール 8・action ネゴシエーション・`used` ソース拒否）・`CONTRIBUTING.md`（完了。実機 TTY ロック検証は残課題） |
 
 詳細は [`DESIGN.md`](./DESIGN.md) を参照してください。

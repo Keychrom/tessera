@@ -49,6 +49,8 @@ Window_Item :: struct {
     tex_vflip:    bool,
     is_dmabuf:    bool,
     is_cursor:    bool,
+    is_lock:      bool,
+    is_dnd_icon:  bool,
 
     // Spring-driven visual geometry (logical geometry commits instantly)
     spring_x:     anim.Spring,
@@ -122,6 +124,10 @@ App :: struct {
     m5_test:        bool,
     m6_test:        bool,
     m7_test:        bool,
+    m8_test:        bool,
+    session_locked: bool,
+    lock_focus_id:  u64,
+    saved_focus_before_lock: u64,
     m5_popup_focus_paused: bool,
     fx_draws_last_frame: int,
     direct_draws_last_frame: int,
@@ -137,6 +143,11 @@ find_item :: proc(id: u64) -> ^Window_Item {
 }
 
 focus_window :: proc(id: u64) {
+    if app.session_locked || shim.ts_session_lock_is_locked(app.server) != 0 {
+        if id == 0 do return
+        lw := find_item(id)
+        if lw == nil || !lw.is_lock do return
+    }
     changed := app.focused_id != id
     app.focused_id = id
     for i in 0..<app.win_count {
@@ -387,6 +398,31 @@ on_surface_created :: proc "c" (user: rawptr, surface_id: u64) {
 
 on_surface_committed :: proc "c" (user: rawptr, surface_id: u64, width: i32, height: i32, has_buffer: i32) {
     context = runtime.default_context()
+    srole := shim.ts_surface_role(app.server, surface_id)
+    if srole == 7 || srole == 8 {
+        item := ensure_non_toplevel_item(surface_id, .Created)
+        if item != nil {
+            item.is_lock = (srole == 7)
+            item.is_dnd_icon = (srole == 8)
+            item.is_toplevel = false
+            item.is_popup = false
+            item.is_subsurface = false
+            item.is_layer = false
+            item.record.mapped = false
+            item.record.state = .Created
+            if has_buffer != 0 && width > 0 && height > 0 {
+                item.record.width = width
+                item.record.height = height
+                item.record.has_buffer = true
+                item.needs_upload = true
+            } else if has_buffer == 0 {
+                item.record.has_buffer = false
+            }
+            if srole == 7 do app.lock_focus_id = surface_id
+        }
+        request_redraw()
+        return
+    }
     w := find_item(surface_id)
     if w == nil do return
     if has_buffer != 0 && width > 0 && height > 0 {
@@ -479,6 +515,16 @@ on_surface_destroyed :: proc "c" (user: rawptr, surface_id: u64) {
     }
     if removed {
         wm.tree_remove(&app.tree, surface_id)
+        if app.session_locked {
+            if app.lock_focus_id == surface_id do app.lock_focus_id = 0
+            if lid := find_lock_surface_id(); lid != 0 {
+                app.lock_focus_id = lid
+                shim.ts_keyboard_set_focus(app.server, lid)
+            }
+            request_redraw()
+            fmt.printf("[tessera] surface removed under lock: id=%d\n", surface_id)
+            return
+        }
         if app.focused_id == surface_id {
             next_id: u64 = 0
             for i in 0..<app.win_count {
@@ -905,6 +951,12 @@ nested_on_key :: proc "c" (user: rawptr, key: u32, state: u32, time_ms: u32, key
         shim.ts_server_stop(app.server)
         return
     }
+    if app.session_locked || shim.ts_session_lock_is_locked(app.server) != 0 {
+        app.session_locked = true
+        // Route directly to the focused lock surface's keyboard, bypassing IME and WM bindings
+        shim.ts_keyboard_send_key_direct(app.server, key, state, time_ms)
+        return
+    }
     mod_down := app.alt_down || (app.cfg.mod_key == .Super && (app.super_down || mod_active(1)))
     action := wm.resolve_mode_binding(keysym, app.mode, mod_down, app.shift_down)
     // Custom spawn binding (e.g. Super+Return overridden or alternate key from [[bindings]])
@@ -1119,6 +1171,10 @@ nested_on_mods :: proc "c" (user: rawptr, depressed: u32, latched: u32, locked: 
     app.ctrl_down = ctrl_down != 0
     app.shift_down = shift_down != 0
     app.super_down = mod_active(1)
+    if app.session_locked || shim.ts_session_lock_is_locked(app.server) != 0 {
+        shim.ts_keyboard_send_modifiers(app.server, depressed, latched, locked, group)
+        return
+    }
     // Do not pass Mod to clients when a compositor binding consumes it
     if app.mode != .Move_Resize {
         shim.ts_keyboard_send_modifiers(app.server, depressed, latched, locked, group)
@@ -1417,6 +1473,12 @@ nested_on_ptr_motion :: proc "c" (user: rawptr, x: i32, y: i32, time_ms: u32) {
     context = runtime.default_context()
     ptr_last_x = x
     ptr_last_y = y
+    if app.session_locked || shim.ts_session_lock_is_locked(app.server) != 0 {
+        app.session_locked = true
+        lsid := find_lock_surface_id()
+        shim.ts_pointer_send_motion(app.server, lsid, x, y, x, y, time_ms)
+        return
+    }
     if app.mode == .Overview {
         sid_ov := ptr_hit_test_cam(x, y)
         if sid_ov != 0 && sid_ov != app.focused_id {
@@ -1446,6 +1508,10 @@ ptr_last_y: i32
 
 nested_on_ptr_button :: proc "c" (user: rawptr, button: u32, state: u32, time_ms: u32) {
     context = runtime.default_context()
+    if app.session_locked || shim.ts_session_lock_is_locked(app.server) != 0 {
+        shim.ts_pointer_send_button(app.server, button, state, time_ms)
+        return
+    }
     if app.mode == .Overview {
         if state == 1 && button == 0x110 {
             hit_ov := ptr_hit_test_cam(ptr_last_x, ptr_last_y)
@@ -1477,6 +1543,9 @@ nested_on_ptr_button :: proc "c" (user: rawptr, button: u32, state: u32, time_ms
 
 nested_on_ptr_axis :: proc "c" (user: rawptr, axis: u32, value120: i32, time_ms: u32) {
     context = runtime.default_context()
+    if app.session_locked || shim.ts_session_lock_is_locked(app.server) != 0 {
+        return
+    }
     if app.mode == .Overview do return
     // Convert value120 back to Wayland wl_fixed_t (value * 256 = value120 * 256 / 120)
     fixed := i32((value120 * 256) / 120)
@@ -1551,6 +1620,31 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
     }
 
     render.begin_frame(r, app.out_w, app.out_h)
+
+    // M8: session lock isolation — solid fallback + lock surfaces ONLY. Never draw normal windows,
+    // popups, layer shells, IME popups, DND icons, or compositor cursor while locked.
+    if app.session_locked || shim.ts_session_lock_is_locked(app.server) != 0 {
+        app.session_locked = true
+        render.draw_rect(r, app.out_w, app.out_h, 0, 0, f32(app.out_w), f32(app.out_h), 1.0, true, 0.0, 0.0, 0.0, 1.0, false, 0, 0, 1, 1)
+        for i in 0..<app.win_count {
+            w := &app.windows[i]
+            if !w.is_lock || !w.tex_uploaded || w.tex_id == 0 do continue
+            render.draw_rect_tex(r, app.out_w, app.out_h, 0, 0, f32(app.out_w), f32(app.out_h), 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, v1_of(w.tex_vflip), 1.0, v2_of(w.tex_vflip), w.tex_id)
+        }
+        if m7_shot_name != "" && !m7_shot_done {
+            m5_save(m7_shot_name)
+            m7_shot_name = ""
+            m7_shot_done = true
+        }
+        if use_tty {
+            if shim.ts_tty_swap_buffers() != 0 do request_redraw()
+        } else {
+            shim.ts_nested_swap_buffers(app.nested)
+        }
+        shim.ts_server_complete_frame_callbacks(app.server)
+        shim.ts_server_flush_clients(app.server)
+        return 0
+    }
 
     // 0) Background and bottom layers underneath tiled windows
     for i in 0..<app.win_count {
@@ -1693,6 +1787,17 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
         }
     }
     if ime_pid != 0 do app.m3b_ime_popup_drawn = true
+
+    // M8: DND drag icon drawn above windows/popups, below compositor cursor
+    if shim.ts_dnd_is_active(app.server) != 0 {
+        dx, dy: i32
+        did := shim.ts_dnd_get_icon(app.server, &dx, &dy)
+        if did != 0 {
+            if iw := find_item(did); iw != nil && iw.is_dnd_icon && iw.tex_uploaded && iw.tex_id != 0 {
+                render.draw_rect_tex(r, app.out_w, app.out_h, f32(dx), f32(dy), f32(iw.tex_w), f32(iw.tex_h), 1.0, false, 0, 0, 0, 1, !iw.is_xrgb, 0.0, v1_of(iw.tex_vflip), 1.0, v2_of(iw.tex_vflip), iw.tex_id)
+            }
+        }
+    }
 
     draw_software_cursor()
 
@@ -2221,6 +2326,382 @@ draw_software_cursor :: proc() {
         1.0, false, 0, 0, 0, 1, true, 0.0, 0.0, 1.0, 1.0, tid)
 }
 
+// --- M8: session lock & DND compositor callbacks ---
+
+find_lock_surface_id :: proc() -> u64 {
+    first: u64 = 0
+    for i in 0..<app.win_count {
+        w := &app.windows[i]
+        if !w.is_lock do continue
+        if first == 0 do first = w.id
+        if w.tex_uploaded do return w.id
+    }
+    return first
+}
+
+on_lock_change_cb :: proc "c" (user: rawptr, locked: c.int) {
+    context = runtime.default_context()
+    _ = user
+    now_locked := locked != 0
+    was_locked := app.session_locked
+    app.session_locked = now_locked
+    if now_locked && !was_locked {
+        app.saved_focus_before_lock = app.focused_id
+        app.focused_id = 0
+        app.mode = .Normal
+        for i in 0..<app.win_count do app.windows[i].record.focused = false
+        fmt.println("[tessera] session lock active: normal surfaces hidden and input isolated")
+    } else if !now_locked && was_locked {
+        fmt.printf("[tessera] session unlocked (completed=%d)\n", int(shim.ts_session_lock_completed_count(app.server)))
+        restore_id := app.saved_focus_before_lock
+        app.saved_focus_before_lock = 0
+        if restore_id != 0 {
+            if w := find_item(restore_id); w != nil && w.record.mapped {
+                focus_window(restore_id)
+            }
+        }
+    }
+    request_redraw()
+}
+
+on_dnd_change_cb :: proc "c" (user: rawptr, active: c.int, icon_surf_id: u64) {
+    context = runtime.default_context()
+    _ = user
+    fmt.printf("[tessera] dnd change: active=%d icon_surface=%d\n", int(active), icon_surf_id)
+    request_redraw()
+}
+
+m8_ticks := 0
+m8_stage := 0
+m8_stage_tick := 0
+m8_retries := 0
+m8_src_x, m8_src_y: i32 = 0, 0
+m8_dst_x, m8_dst_y: i32 = 0, 0
+
+m8_fail :: proc(msg: string) {
+    fmt.eprintf("[m8-test] FAIL: %s\n", msg)
+    app.self_test_failed = true
+    shim.ts_server_stop(app.server)
+}
+
+m8_spawn :: proc(mode, tag: string) {
+    bin := find_test_binary("m8_client")
+    if bin == "" {
+        m8_fail("m8_client binary not found")
+        return
+    }
+    log_path := fmt.tprintf("/tmp/tessera-m8-%s.log", tag)
+    os.remove(log_path)
+    cmd_str := fmt.tprintf(`"%s" "%s" > "%s" 2>&1`, bin, mode, log_path)
+    cmd_c := strings.clone_to_cstring(cmd_str, context.temp_allocator)
+    pid := shim.ts_spawn_command(cstring(&app.socket_name[0]), cmd_c)
+    fmt.printf("[m8-test] spawned m8_client %s pid=%d log=%s\n", mode, pid, log_path)
+}
+
+m8_read_log :: proc(tag: string) -> string {
+    p := fmt.tprintf("/tmp/tessera-m8-%s.log", tag)
+    data, err := os.read_entire_file(p, context.temp_allocator)
+    if err != nil do return ""
+    return string(data)
+}
+
+m8_find_normal :: proc(w, h: i32) -> ^Window_Item {
+    for i in 0..<app.win_count {
+        it := &app.windows[i]
+        if it.is_cursor || it.is_lock || it.is_dnd_icon || it.is_popup || it.is_ime_popup || it.is_layer do continue
+        if it.record.mapped && it.record.width == w && it.record.height == h do return it
+    }
+    return nil
+}
+
+m8_count_mapped_normals :: proc() -> int {
+    n := 0
+    for i in 0..<app.win_count {
+        it := &app.windows[i]
+        if it.is_cursor || it.is_lock || it.is_dnd_icon || it.is_popup || it.is_ime_popup || it.is_layer do continue
+        if it.record.mapped do n += 1
+    }
+    return n
+}
+
+m8_self_test_cb :: proc "c" (data: rawptr) -> c.int {
+    context = runtime.default_context()
+    _ = data
+    m8_ticks += 1
+    t := m8_ticks
+
+    if t > 600 {
+        m8_fail(fmt.tprintf("global timeout at stage=%d", m8_stage))
+        return 1
+    }
+
+    switch m8_stage {
+    case 0:
+        app.cfg.anim_enabled = false
+        app.cfg.fx_enabled = false
+        apply_layout()
+        for i in 0..<6 { _ = step_springs(0.25) }
+        m8_spawn("dndsrc", "src")
+        m8_spawn("dnddst", "dst")
+        m8_spawn("dndbad", "dndbad")
+        m8_spawn("dndused", "dndused")
+        m8_stage = 1
+        m8_stage_tick = t
+        return 0
+
+    case 1:
+        // Error clients must be rejected and disconnect, leaving exactly two normal windows
+        bad_log := m8_read_log("dndbad")
+        used_log := m8_read_log("dndused")
+        src_w := m8_find_normal(400, 300)
+        dst_w := m8_find_normal(360, 280)
+        ok := strings.contains(bad_log, "M8_DND_ICON_ROLE_ERR") &&
+              strings.contains(used_log, "M8_DND_USED_SOURCE_ERR") &&
+              src_w != nil && dst_w != nil && m8_count_mapped_normals() == 2
+        if ok {
+            for i in 0..<6 { _ = step_springs(0.25) }
+            r1 := window_screen_rect(src_w)
+            r2 := window_screen_rect(dst_w)
+            m8_src_x, m8_src_y = i32(r1.x + r1.w * 0.5), i32(r1.y + r1.h * 0.5)
+            m8_dst_x, m8_dst_y = i32(r2.x + r2.w * 0.5), i32(r2.y + r2.h * 0.5)
+            fmt.printf("[m8-test] DND error rejections OK; src rect=(%.0f,%.0f %.0fx%.0f) dst rect=(%.0f,%.0f %.0fx%.0f)\n",
+                r1.x, r1.y, r1.w, r1.h, r2.x, r2.y, r2.w, r2.h)
+            nested_on_ptr_motion(nil, m8_src_x, m8_src_y, u32(time_ms_now()))
+            request_redraw()
+            m8_stage = 2
+            m8_stage_tick = t
+            return 0
+        }
+        if t - m8_stage_tick > 120 {
+            m8_fail(fmt.tprintf("DND setup/role/used-source rejections timed out: src=%v dst=%v normals=%d bad=%v used=%v",
+                src_w != nil, dst_w != nil, m8_count_mapped_normals(),
+                strings.contains(bad_log, "M8_DND_ICON_ROLE_ERR"), strings.contains(used_log, "M8_DND_USED_SOURCE_ERR")))
+            return 1
+        }
+        request_redraw()
+        return 0
+
+    case 2:
+        // Press left button on dndsrc origin window to trigger start_drag with button serial
+        nested_on_ptr_button(nil, 0x110, 1, u32(time_ms_now()))
+        m8_stage = 3
+        m8_stage_tick = t
+        return 0
+
+    case 3:
+        if shim.ts_dnd_is_active(app.server) == 1 {
+            ix, iy: i32
+            did := shim.ts_dnd_get_icon(app.server, &ix, &iy)
+            iw := find_item(did) if did != 0 else nil
+            src_log := m8_read_log("src")
+            if iw != nil && iw.is_dnd_icon && iw.tex_uploaded && strings.contains(src_log, "M8_DND_START") {
+                fmt.printf("[m8-test] drag active: icon_id=%d role=%d icon_xy=(%d,%d) tex=%dx%d\n",
+                    did, shim.ts_surface_role(app.server, did), ix, iy, iw.tex_w, iw.tex_h)
+                // Move pointer over destination window
+                nested_on_ptr_motion(nil, m8_dst_x, m8_dst_y, u32(time_ms_now()))
+                request_redraw()
+                m7_request_shot("m8_1_dnd_drag.ppm")
+                m8_stage = 4
+                m8_stage_tick = t
+                return 0
+            }
+        }
+        if t - m8_stage_tick > 100 {
+            m8_fail(fmt.tprintf("DND did not start with uploaded icon (active=%d)", int(shim.ts_dnd_is_active(app.server))))
+            return 1
+        }
+        request_redraw()
+        return 0
+
+    case 4:
+        if !m7_shot_done {
+            if t - m8_stage_tick > 60 {
+                m8_fail("DND screenshot timed out")
+                return 1
+            }
+            request_redraw()
+            return 0
+        }
+        dst_log := m8_read_log("dst")
+        enter_ok := strings.contains(dst_log, "M8_DND_ENTER") && strings.contains(dst_log, "mime_ok=1")
+        r, g, b, pok := m7_ppm_pixel("m8_1_dnd_drag.ppm", m8_dst_x + 42, m8_dst_y + 42)
+        cyan_ok := pok && r < 40 && g > 200 && b > 230
+        fmt.printf("[m8-test] DND icon pixel at (%d,%d)=(%d,%d,%d) enter_ok=%v\n", m8_dst_x + 42, m8_dst_y + 42, r, g, b, enter_ok)
+        if !enter_ok || !cyan_ok {
+            m8_retries += 1
+            if m8_retries <= 6 {
+                // Re-send motion so target receives enter/motion reliably, then retake shot
+                nested_on_ptr_motion(nil, m8_dst_x, m8_dst_y, u32(time_ms_now()))
+                m7_request_shot("m8_1_dnd_drag.ppm")
+                return 0
+            }
+            m8_fail("DND target enter or cyan icon pixel check failed")
+            return 1
+        }
+        m8_retries = 0
+        // Release left button over target -> drop + finish -> dnd_finished
+        nested_on_ptr_button(nil, 0x110, 0, u32(time_ms_now()))
+        m8_stage = 5
+        m8_stage_tick = t
+        return 0
+
+    case 5:
+        src_log := m8_read_log("src")
+        dst_log := m8_read_log("dst")
+        comp := int(shim.ts_dnd_completed_count(app.server))
+        drops := int(shim.ts_dnd_drop_count(app.server))
+        if shim.ts_dnd_is_active(app.server) == 0 && comp == 1 && drops == 1 &&
+           strings.contains(src_log, "M8_DND_FINISHED") {
+            fmt.printf("[m8-test] DND drop+finish succeeded: completed=%d drops=%d dst_drop_log=%v\n",
+                comp, drops, strings.contains(dst_log, "M8_DND_DROP"))
+            // Now spawn real session lock client
+            m8_spawn("lock", "lock")
+            m8_stage = 6
+            m8_stage_tick = t
+            return 0
+        }
+        if t - m8_stage_tick > 100 {
+            m8_fail(fmt.tprintf("DND finish timed out: active=%d completed=%d drops=%d src_fin=%v",
+                int(shim.ts_dnd_is_active(app.server)), comp, drops, strings.contains(src_log, "M8_DND_FINISHED")))
+            return 1
+        }
+        request_redraw()
+        return 0
+
+    case 6:
+        lock_log := m8_read_log("lock")
+        if app.session_locked && shim.ts_session_lock_is_locked(app.server) != 0 &&
+           strings.contains(lock_log, "M8_LOCKED_EVENT") && strings.contains(lock_log, "M8_LOCK_SURFACE_MAPPED") {
+            // Verify lock surface window item exists with uploaded texture
+            has_lock_tex := false
+            for i in 0..<app.win_count {
+                w := &app.windows[i]
+                if w.is_lock && w.tex_uploaded && shim.ts_surface_role(app.server, w.id) == 7 do has_lock_tex = true
+            }
+            if has_lock_tex {
+                fmt.println("[m8-test] lock surface mapped and active; verifying locked frame pixels...")
+                m7_request_shot("m8_2_lock_screen.ppm")
+                m8_stage = 7
+                m8_stage_tick = t
+                return 0
+            }
+        }
+        if t - m8_stage_tick > 100 {
+            m8_fail(fmt.tprintf("session lock did not activate with lock surface: locked=%d log_locked=%v",
+                int(shim.ts_session_lock_is_locked(app.server)), strings.contains(lock_log, "M8_LOCKED_EVENT")))
+            return 1
+        }
+        request_redraw()
+        return 0
+
+    case 7:
+        if !m7_shot_done {
+            if t - m8_stage_tick > 60 {
+                m8_fail("lock screen screenshot timed out")
+                return 1
+            }
+            request_redraw()
+            return 0
+        }
+        // Lock buffer: blue (16,64,224) everywhere, green (0,255,64) 60x60 patch at (200..260,200..260)
+        r1, g1, b1, ok1 := m7_ppm_pixel("m8_2_lock_screen.ppm", 20, 20)
+        r2, g2, b2, ok2 := m7_ppm_pixel("m8_2_lock_screen.ppm", 230, 230)
+        r3, g3, b3, ok3 := m7_ppm_pixel("m8_2_lock_screen.ppm", m8_dst_x, 40)
+        blue_ok := ok1 && r1 < 40 && g1 < 100 && b1 > 180
+        patch_ok := ok2 && r2 < 40 && g2 > 210 && b2 < 100
+        bg_ok := ok3 && r3 < 40 && g3 < 100 && b3 > 180
+        fmt.printf("[m8-test] lock pixels: (20,20)=(%d,%d,%d) patch(230,230)=(%d,%d,%d) over_dst(%d,40)=(%d,%d,%d)\n",
+            r1, g1, b1, r2, g2, b2, m8_dst_x, r3, g3, b3)
+        if !blue_ok || !patch_ok || !bg_ok {
+            m8_retries += 1
+            if m8_retries <= 6 {
+                m7_request_shot("m8_2_lock_screen.ppm")
+                return 0
+            }
+            m8_fail("lock screen pixels did not match lock buffer (normal window leaked or missing lock surface)")
+            return 1
+        }
+        m8_retries = 0
+        // Send KEY_SPACE (57) press to focused lock surface -> lock client unlock_and_destroy
+        tnow := u32(time_ms_now())
+        nested_on_key(nil, 57, 1, tnow, 0x20, nil)
+        nested_on_key(nil, 57, 0, tnow + 10, 0x20, nil)
+        m8_stage = 8
+        m8_stage_tick = t
+        return 0
+
+    case 8:
+        lock_log := m8_read_log("lock")
+        unlocked := app.session_locked == false && shim.ts_session_lock_is_locked(app.server) == 0
+        if unlocked && strings.contains(lock_log, "M8_UNLOCK_SENT") && int(shim.ts_session_lock_completed_count(app.server)) == 1 {
+            fmt.println("[m8-test] unlock_and_destroy completed via lock-surface keyboard routing; checking post-unlock pixels...")
+            for i in 0..<4 { request_redraw() }
+            m7_request_shot("m8_3_after_unlock.ppm")
+            m8_stage = 9
+            m8_stage_tick = t
+            return 0
+        }
+        if t - m8_stage_tick > 80 {
+            m8_fail(fmt.tprintf("unlock timed out: session_locked=%v c_locked=%d log_unlock=%v completed=%d",
+                app.session_locked, int(shim.ts_session_lock_is_locked(app.server)),
+                strings.contains(lock_log, "M8_UNLOCK_SENT"), int(shim.ts_session_lock_completed_count(app.server))))
+            return 1
+        }
+        request_redraw()
+        return 0
+
+    case 9:
+        if !m7_shot_done {
+            if t - m8_stage_tick > 60 {
+                m8_fail("post-unlock screenshot timed out")
+                return 1
+            }
+            request_redraw()
+            return 0
+        }
+        // Normal red window (0xd02828) or green window (0x20b848) must be visible again at src center
+        r, g, b, ok := m7_ppm_pixel("m8_3_after_unlock.ppm", m8_src_x, m8_src_y)
+        red_back := ok && r > 160 && g < 90 && b < 90
+        fmt.printf("[m8-test] post-unlock pixel at (%d,%d)=(%d,%d,%d) normal_visible=%v\n", m8_src_x, m8_src_y, r, g, b, red_back)
+        if !red_back {
+            m8_retries += 1
+            if m8_retries <= 5 {
+                request_redraw()
+                m7_request_shot("m8_3_after_unlock.ppm")
+                return 0
+            }
+            m8_fail("normal window was not restored after unlock")
+            return 1
+        }
+        m8_retries = 0
+        // Spawn protocol error clients last so they cannot disrupt the successful lock lifecycle
+        m8_spawn("lockcommit", "lcommit")
+        m8_spawn("locknull", "lnull")
+        m8_stage = 10
+        m8_stage_tick = t
+        return 0
+
+    case 10:
+        lc := m8_read_log("lcommit")
+        ln := m8_read_log("lnull")
+        if strings.contains(lc, "M8_LOCK_COMMIT_BEFORE_ACK_ERR") && strings.contains(ln, "M8_LOCK_NULL_BUFFER_ERR") {
+            fmt.printf("[m8-test] lock protocol errors verified: commit_err=%v null_err=%v\n",
+                strings.contains(lc, "M8_LOCK_COMMIT_BEFORE_ACK_ERR"),
+                strings.contains(ln, "M8_LOCK_NULL_BUFFER_ERR"))
+            fmt.println("[self-test] PASS")
+            shim.ts_server_stop(app.server)
+            return 1
+        }
+        if t - m8_stage_tick > 120 {
+            m8_fail("lock commit/null error clients did not report protocol errors")
+            return 1
+        }
+        request_redraw()
+        return 0
+    }
+    return 0
+}
+
 m7_ticks := 0
 m7_stage := 0
 m7_stage_tick := 0
@@ -2570,6 +3051,8 @@ main :: proc() {
             app.m6_test = true
         } else if args[i] == "--m7-test" {
             app.m7_test = true
+        } else if args[i] == "--m8-test" {
+            app.m8_test = true
         } else if args[i] == "--m5-test" {
             app.m5_test = true
         } else if args[i] == "--m3b-test" {
@@ -2696,6 +3179,8 @@ main :: proc() {
     shim.ts_server_set_ime_hooks(app.server, &ime_hooks, nil)
     shim.ts_cursor_set_change_cb(app.server, on_cursor_change, nil)
     shim.ts_server_set_activate_cb(app.server, on_surface_activate_cb, nil)
+    shim.ts_session_lock_set_change_cb(app.server, on_lock_change_cb, nil)
+    shim.ts_dnd_set_change_cb(app.server, on_dnd_change_cb, nil)
     shim.ts_server_set_sighup_callback(app.server, reload_config_cb, nil)
     if dump_frame_path != "" {
         shim.ts_server_add_timer(app.server, 250, dump_frame_timer_cb, nil)
@@ -2809,6 +3294,13 @@ main :: proc() {
         app.cam.cx = f32(app.out_w) * 0.5
         app.cam.cy = f32(app.out_h) * 0.5
         shim.ts_server_add_timer(app.server, 100, m7_self_test_cb, nil)
+    }
+    if app.m8_test {
+        app.self_test_failed = false
+        app.cam.zoom = 1
+        app.cam.cx = f32(app.out_w) * 0.5
+        app.cam.cy = f32(app.out_h) * 0.5
+        shim.ts_server_add_timer(app.server, 100, m8_self_test_cb, nil)
     }
     if app.m5_test {
         app.self_test_failed = false

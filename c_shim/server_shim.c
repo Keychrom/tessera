@@ -272,8 +272,17 @@ static void surface_handle_commit(struct wl_client *client, struct wl_resource *
         return;
     }
 
-    /* IME input popup surface (role 5) or cursor surface (role 6): plain wl_surface buffer, compositor-positioned. */
-    if (sc->role == 5 || sc->role == TS_ROLE_CURSOR) {
+    /* Session lock surface (role 7): validate protocol invariants before promoting buffer. */
+    if (sc->role == TS_ROLE_LOCK) {
+        if (ts_session_lock_on_surface_commit(sc)) {
+            ts_flush_frame_callbacks(sc);
+            ts_server_flush_clients(sc->server);
+            return;
+        }
+    }
+
+    /* IME input popup (5), cursor (6), session lock (7), DND icon (8): plain wl_surface buffer, compositor-positioned. */
+    if (sc->role == 5 || sc->role == TS_ROLE_CURSOR || sc->role == TS_ROLE_LOCK || sc->role == TS_ROLE_DND_ICON) {
         surface_release_current(sc);
         sc->current_buffer = sc->pending_buffer;
         sc->pending_buffer = NULL;
@@ -286,6 +295,9 @@ static void surface_handle_commit(struct wl_client *client, struct wl_resource *
             sc->server->hooks.on_surface_committed(sc->server->user, sc->id, sc->current_w, sc->current_h, has_buf5);
         }
         sc->frame_cb_deferred = 1;
+        if (sc->role == TS_ROLE_LOCK) {
+            ts_session_lock_after_commit(sc);
+        }
         return;
     }
 
@@ -336,6 +348,7 @@ void ts_server_complete_frame_callbacks(ts_server *s) {
         }
     }
     if (any) wl_display_flush_clients(s->display);
+    ts_session_lock_after_present(s);
 }
 
 static void surface_handle_set_buffer_transform(struct wl_client *client, struct wl_resource *r, int32_t transform) {
@@ -353,7 +366,11 @@ static void surface_handle_set_buffer_scale(struct wl_client *client, struct wl_
 }
 
 static void surface_handle_offset(struct wl_client *client, struct wl_resource *r, int32_t dx, int32_t dy) {
-    (void)client; (void)r; (void)dx; (void)dy;
+    (void)client;
+    ts_surface_ctx *sc = (ts_surface_ctx *)wl_resource_get_user_data(r);
+    if (!sc) return;
+    sc->icon_dx = dx;
+    sc->icon_dy = dy;
 }
 
 static const struct wl_surface_interface surface_impl = {
@@ -376,6 +393,8 @@ static void surface_on_destroy(struct wl_listener *l, void *data) {
     ts_server *srv = sc->server;
     uint64_t sid = sc->id;
 
+    ts_session_lock_on_surface_destroyed(sc);
+    ts_dnd_on_surface_destroyed(sc);
     ts_xdg_on_surface_destroyed(sc);
     ts_layer_shell_on_surface_destroyed(sc);
     ts_ime_on_surface_destroyed(sc);
@@ -818,6 +837,10 @@ void ts_pointer_send_motion(ts_server *s, uint64_t surface_id, int32_t screen_x,
     if (!s) return;
     s->ptr_last_screen_x = screen_x;
     s->ptr_last_screen_y = screen_y;
+    if (s->dnd_active) {
+        ts_data_device_on_pointer_motion(s, surface_id, surf_x, surf_y, time_ms);
+        return;
+    }
     struct seat_client *ksc;
     wl_list_for_each(ksc, &s->seat_clients, link) {
         if (!ksc->pointer) continue;
@@ -859,13 +882,20 @@ void ts_pointer_send_motion(ts_server *s, uint64_t surface_id, int32_t screen_x,
 }
 
 void ts_pointer_send_button(ts_server *s, uint32_t button, uint32_t state, uint32_t time_ms) {
-    if (!s || !s->ptr_focus_id) return;
+    if (!s) return;
+    uint32_t bserial = wl_display_next_serial(s->display);
+    if (state == 1) s->last_button_serial = bserial;
+    if (s->dnd_active) {
+        ts_data_device_on_pointer_button(s, button, state, time_ms);
+        return;
+    }
+    if (!s->ptr_focus_id) return;
     ts_surface_ctx *sc = ts_server_find_surface(s, s->ptr_focus_id);
     if (!sc || !sc->wl_res) return;
     struct seat_client *ksc;
     wl_list_for_each(ksc, &s->seat_clients, link) {
         if (ksc->pointer && wl_resource_get_client(ksc->pointer) == wl_resource_get_client(sc->wl_res)) {
-            wl_pointer_send_button(ksc->pointer, wl_display_next_serial(s->display), time_ms, button, state);
+            wl_pointer_send_button(ksc->pointer, bserial, time_ms, button, state);
         }
     }
     ts_server_flush_clients(s);
@@ -1045,7 +1075,7 @@ ts_server *ts_server_create(const char *socket_name, char *out_socket, size_t ou
     }
     g_active_server = s;
 
-    if (ts_xdg_init(s) != 0 || ts_data_device_init(s) != 0 || ts_layer_shell_init(s) != 0 || ts_ime_init(s) != 0 || ts_xdg_output_init(s) != 0 || ts_dmabuf_init(s) != 0 || ts_activation_init(s) != 0) {
+    if (ts_xdg_init(s) != 0 || ts_data_device_init(s) != 0 || ts_layer_shell_init(s) != 0 || ts_ime_init(s) != 0 || ts_xdg_output_init(s) != 0 || ts_dmabuf_init(s) != 0 || ts_activation_init(s) != 0 || ts_session_lock_init(s) != 0) {
         wl_display_destroy(display);
         free(s);
         return NULL;
@@ -1111,6 +1141,7 @@ void *ts_server_get_xkb_keymap(ts_server *s) { return s ? s->xkb_keymap : NULL; 
 
 void ts_server_destroy(ts_server *s) {
     if (!s) return;
+    ts_session_lock_cleanup(s);
     ts_activation_cleanup(s);
     wl_display_destroy_clients(s->display);
     wl_display_destroy(s->display);

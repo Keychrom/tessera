@@ -37,6 +37,9 @@ compositors (such as LieraOS/odin-compositor or niri) is copied or translated.
      License: MIT (license text and copyright list are in the XML <copyright> element)
      Copyright © 2020 Aleix Pol Gonzalez <aleixpol@kde.org>
      Copyright © 2020 Carlos Garnacho <carlosg@gnome.org>
+   - protocols/ext-session-lock-v1.xml (ext_session_lock_manager_v1 / ext_session_lock_v1 / ext_session_lock_surface_v1)
+     License: MIT (license text is in the XML <copyright> element)
+     Copyright (C) 2021 Isaac Freund
    - protocols/virtual-keyboard-unstable-v1.xml (zwp_virtual_keyboard_v1)
      License: MIT (license text and copyright list are in the XML <copyright> element)
      Copyright © 2008-2011 Kristian Høgsberg

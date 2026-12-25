@@ -66,10 +66,14 @@ typedef struct ts_surface_ctx {
     uint32_t layer_acked_serial;
     int layer_cfg_sent;
 
+    int32_t icon_dx, icon_dy;          /* DND icon relative offset (wl_surface.offset) */
+    void *lock_ls_state;               /* session_lock_shim.c state while role == TS_ROLE_LOCK */
     struct ts_server *server;
 } ts_surface_ctx;
 
 #define TS_ROLE_CURSOR 6
+#define TS_ROLE_LOCK 7
+#define TS_ROLE_DND_ICON 8
 
 struct seat_client {
     struct wl_list link;
@@ -152,6 +156,35 @@ struct ts_server {
     struct xkb_keymap *xkb_keymap;
     int keymap_fd;
     size_t keymap_size;
+
+    /* M8: session lock (ext_session_lock_v1) */
+    struct wl_global *g_session_lock;
+    int session_lock_latched;          /* 1 once locking starts; stays 1 even if lock client dies */
+    int session_lock_state;            /* 0 = unlocked, 1 = locking (pre-locked event), 2 = locked */
+    int session_lock_ever_sent;        /* locked event sent for current active_lock_res */
+    struct wl_resource *active_lock_res;
+    struct wl_client *active_lock_client;
+    int session_lock_completed_total;
+    void (*on_lock_change_cb)(void *user, int locked);
+    void *lock_change_user;
+
+    /* M8: drag-and-drop (wl_data_device DND) */
+    int dnd_active;
+    int dnd_dropped;
+    int dnd_enter_sent;
+    uint32_t dnd_serial;
+    struct ts_data_source *dnd_source; /* borrowed; cleared in source_on_destroy */
+    struct wl_client *dnd_client;
+    uint64_t dnd_origin_id;
+    uint64_t dnd_icon_id;
+    uint64_t dnd_over_id;
+    struct wl_resource *dnd_offer;     /* borrowed resource pointer; NULLed on destroy */
+    void *dnd_target_dev;              /* struct ts_device_entry * */
+    uint32_t dnd_source_actions, dnd_offer_actions, dnd_offer_preferred, dnd_action;
+    uint32_t last_button_serial;
+    int dnd_completed_total, dnd_drop_total, dnd_cancelled_total;
+    void (*on_dnd_change)(void *user, int active, uint64_t icon_surf_id);
+    void *dnd_change_user;
 };
 
 ts_surface_ctx *ts_server_find_surface(ts_server *s, uint64_t surface_id);
@@ -204,6 +237,8 @@ struct ts_data_source {
     ts_server *server;
     int is_primary;
     int alive;                  /* 1 while source is alive */
+    int used;                   /* 1 once used in set_selection or start_drag */
+    uint32_t supported_actions; /* wl_data_source.set_actions mask (0 = default) */
 };
 
 struct ts_mime_item {
@@ -212,6 +247,10 @@ struct ts_mime_item {
 };
 
 int ts_data_device_init(ts_server *s);
+void ts_dnd_cancel_for_lock(ts_server *s);
+void ts_data_device_on_pointer_motion(ts_server *s, uint64_t surface_id, int32_t sx, int32_t sy, uint32_t time_ms);
+int ts_data_device_on_pointer_button(ts_server *s, uint32_t button, uint32_t state, uint32_t time_ms);
+void ts_dnd_on_surface_destroyed(ts_surface_ctx *sc);
 int ts_xdg_output_init(ts_server *s);
 void ts_data_device_on_keyboard_focus(ts_server *s, ts_surface_ctx *focused_sc);
 void ts_data_device_on_client_destroyed(ts_server *s, struct wl_client *client);
@@ -237,3 +276,10 @@ int ts_layer_on_surface_commit(ts_surface_ctx *sc);
 int ts_server_is_layer_surface(ts_server *s, uint64_t surface_id);
 
 #endif
+
+/* session_lock_shim.c internal helpers */
+int ts_session_lock_init(ts_server *s);
+void ts_session_lock_cleanup(ts_server *s);
+int ts_session_lock_on_surface_commit(ts_surface_ctx *sc);
+void ts_session_lock_after_commit(ts_surface_ctx *sc);
+void ts_session_lock_on_surface_destroyed(ts_surface_ctx *sc);

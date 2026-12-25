@@ -1,4 +1,6 @@
-# Waylandコンポジター 設計書（公開版 v0.11）
+# Waylandコンポジター 設計仕様書（開発版 v0.12）
+
+> **現在の版（v0.12）**: M8 として `ext_session_lock_v1` v1（セッションロック、ロール 7、ロック面隔離・`locked` 提示後のみ有効なロック・`unlock_and_destroy` のみで解除・ロッククライアント死亡時のロック維持と takeover）と `wl_data_device` ドラッグ＆ドロップ（v3 action ネゴシエーション、`used` ソース拒否、アイコン role 8 追従、`leave`/`enter`/`drop`/`finish`/`cancelled` 遷移）を実装し、公開用貢献規程 `CONTRIBUTING.md` を整備した。`--m8-test` で DND のロールエラー／ソース再利用拒否・アイコン描画・ドロップ完了と、ロック画面ピクセル・ロック面キー入力による解除・ロック解除後の通常窓復帰・ロックプロトコルエラー 2 種を検証済み。詳細は §17 に記載。
 
 > **進捗メモ（v0.11）**: M7 としてサーバーサイドカーソル（`wl_pointer.set_cursor` の role 検証・cursor ロール 6・hotspot 反映・NULL 時の内蔵フォールバック矢印描画）と `xdg_activation_v1` v1（使い捨てランダムトークンによるフォーカス昇格）を実装した。あわせて TTY 起動ラッパー `assets/tessera-session` とインストーラ `scripts/install.sh`（`/usr/share/wayland-sessions/tessera.desktop` 配置）を整備し、`--m7-test` でカーソル画像・role 変更プロトコルエラー・トークン使い回し拒否を自動検証した。詳細は §16 に記載。
 
@@ -747,3 +749,88 @@ M3 を一度に実装すると検証対象が大きくなりすぎるため、�
 - **ポインタ入替時のカーソル**: ポインタが別 client の窓へ移った瞬間、その client がまだ `set_cursor` を呼んでいない間はフォールバック矢印が表示される（仕様通りの挙動だが、WM 側カーソル形状の使い分けは今後の課題）。
 - **activation トークンの有効期限・詳細照合**: トークンに時間ベースの失効期限がない（上限 128 件のリングで古いものから破棄）。`set_serial`・`set_surface`・`set_app_id` は記録のみで、`activate` 時には「有効なトークンを知っているか」「ターゲット surface が呼び出し元 client のものか」のみを検証する。
 - **TTY 実機での公開セッション検証は未実施**: `tessera-session` と `install.sh` は配置検証までであり、実機ディスプレイマネージャーからの起動・KMS 表示・`Ctrl+Alt+F*` VT 切替は実機 TTY 検証課題（§13.5）に含まれる。
+
+---
+
+## 17. M8 実装の設計記録（`ext_session_lock_v1`・ドラッグ＆ドロップ・公開貢献規程）
+
+### 17.1 `ext_session_lock_v1` v1 の設計とセキュリティ不変条件
+
+- **プロトコル同梱と生成**: `wayland-protocols` の `staging/ext-session-lock/ext-session-lock-v1.xml` を `protocols/ext-session-lock-v1.xml` にコピー（UTF-8 BOM 無し・LF、MIT・Copyright (C) 2021 Isaac Freund を `THIRD_PARTY_NOTICES` に記載）。インターフェース名に `z` 接頭辞は無く、マネージャー global 名は `ext_session_lock_manager_v1`、バージョン 1 で固定。`build.sh` が server/client ヘッダーと `ext-session-lock-protocol.c` を生成し、`session_lock_shim.c` を C シムにリンクする。
+- **ロック状態機械（`ts_server`）**:
+  - `session_lock_latched`（0/1）が「論理的にセッションがロック状態か」を示すフラグで、Odin 描画側は `ts_session_lock_is_locked` とコールバック（`on_lock_change_cb`）で即座に参照する。`session_lock_state` は内部状態（0=非ロック、1=ロック要求受領〜最初のロックフレーム提示前、2=`locked` 送信済み確定ロック）を表す。
+  - `lock()` リクエストを受けた瞬間に `session_lock_latched = 1`・`state = 1` にし、`active_lock_res` を登録、`ts_dnd_cancel_for_lock` で進行中のドラッグ＆ドロップを必ずキャンセルし、`ts_keyboard_set_focus(s, 0)` で通常窓のキーボードフォーカスを外す。**この時点ですでに画面には通常窓を一切描画しない**（§17.2 のロック専用描画パス）。
+  - `locked` イベントはロック直後に即送らず、合成器が最初のフレームを提示した直後（`ts_server_complete_frame_callbacks` 内から `ts_session_lock_after_present` を呼ぶ）に送り、`state = 2`・`session_lock_ever_sent = 1` にする。これにより、まだロック画面が準備できていないのにアンロック扱いになる瞬間や、ロック画面未提示のまま `locked` だけが飛ぶ不整合を防ぐ。
+  - 既に別クライアントがロックを所有している最中に別クライアントが `lock()` した場合は、既存ロックには干渉せず新しい `ext_session_lock_v1` オブジェクトへ `finished` だけを送って拒否する。
+- **ロック解除・破棄の厳密な制約**:
+  - `locked` 送信後（`session_lock_ever_sent`）に `destroy` リクエストが来た場合は `EXT_SESSION_LOCK_V1_ERROR_INVALID_DESTROY` を post する。
+  - `locked` 送信前に `unlock_and_destroy` された場合は `EXT_SESSION_LOCK_V1_ERROR_INVALID_UNLOCK` を post する。
+  - `unlock_and_destroy` が正常に受理された場合のみ、**`wl_resource_destroy` を呼ぶ前に** `session_lock_latched`・`state`・`ever_sent`・`active_lock_res` をすべてクリアしてから `wl_resource_destroy` を実行する（破棄デストラクタ `lock_res_dtor` 内で再入判定が走っても誤ってロック維持しないため）。完了カウンタ `session_lock_completed_total` を加算し、通知コールバックで Odin に解除を伝える。
+  - **クライアント死亡時の扱い**: `lock_res_dtor` で `active_lock_res == r` を確認し、既に `locked` を送っていた場合は**ロックを解除せず** `state = 2` を維持する（ロック面が残っていればそれを描画し、なければ黒色のフォールバックを描画し続ける）。その後 `active_lock_res == NULL` になった状態で新たな `lock()` が呼ばれれば takeover として受け付けられる。一方、`locked` を送る前のクライアント死亡・プロトコルエラー切断（`lockcommit`・`locknull` のエラー検証含む）は未確定ロックのキャンセルとみなして `session_lock_latched = 0` に戻す。
+- **ロックサーフェス（`ext_session_lock_surface_v1`、role = `TS_ROLE_LOCK` = 7）**:
+  - `get_lock_surface(id, surface, output)` の検証: `active_lock_res == r` かつラッチ中であること、`wl_surface` と `wl_output` の両方が呼び出し元クライアントのリソースであること、`sc->role == 0` かつ `xds == NULL` で `lock_ls_state` 未設定であること（違反は `EXT_SESSION_LOCK_V1_ERROR_ROLE`）、一度もバッファを attach/commit していないこと（`has_buffer || pending_buffer || current_buffer` が真なら `EXT_SESSION_LOCK_V1_ERROR_ALREADY_CONSTRUCTED`）、同一クライアント・同一 output に既存のロック面がないこと（`EXT_SESSION_LOCK_V1_ERROR_DUPLICATE_OUTPUT`）。合格すると `role = 7` を設定して `configure(serial, out_w, out_h)` を送る。仕様により、ロック成功・`locked` 送信まではロック面を表示せず内部コミット受付だけ行う。
+  - `surface_handle_commit` で role 7 はプレーン `wl_surface` バッファ経路（role 5 IME・role 6 カーソルと同じ経路）に入る前に `ts_session_lock_on_surface_commit` を呼ぶ。検証は①初回 `ack_configure` 済みであること（未 ack なら `EXT_SESSION_LOCK_SURFACE_V1_ERROR_COMMIT_BEFORE_FIRST_ACK`）②非 NULL バッファが attach されていること（`EXT_SESSION_LOCK_SURFACE_V1_ERROR_NULL_BUFFER`）③バッファ論理サイズが output の `out_w × out_h` と一致すること（`EXT_SESSION_LOCK_SURFACE_V1_ERROR_DIMENSIONS_MISMATCH`）の 3 点。エラー時はバッファを昇格させず、フレームコールバックだけは必ずフラッシュしてクライアントの停止を防ぐ。`ack_configure` の serial は発行した `cfg_serial` と一致しなければ `INVALID_SERIAL` エラーとする。
+  - 有効なロック面コミット後は `ts_session_lock_after_commit` がロック面へ `ts_keyboard_set_focus` を実行する。サーフェス破棄時は `ts_session_lock_on_surface_destroyed` で `lock_ls_state` を安全に解放し `sc` 参照を切る。
+
+### 17.2 ロック中の描画・入力隔離と通常窓の復元（Odin 側）
+
+- **`Window_Item` の追加フラグとタイルツリー非参加**: `is_lock`・`is_dnd_icon`・`App.session_locked`・`App.lock_focus_id`・`App.saved_focus_before_lock` を追加。`on_surface_committed` の先頭で `shim.ts_surface_role` が 7 または 8 の場合は `ensure_non_toplevel_item` でアイテムを確保して `is_lock`／`is_dnd_icon` を立て、`is_toplevel = false`・`record.mapped = false`・`record.state = .Created` にして `wm.tree_insert` や `apply_layout` を呼ばない（テクスチャのアップロードだけは `needs_upload` 経路で実行されるのでロック面のバッファは GPU に載る）。role 8 は描画専用で `is_dnd_icon` フラグと `ts_dnd_get_icon` で位置決めする。
+- **ロック専用描画パス**: `redraw_callback` では `render.begin_frame` の直後にロック判定（`app.session_locked || ts_session_lock_is_locked`）を行い、真なら以下のみを実行して早期 return する。
+  1. 全面を黒（`0,0,0,1`）で塗りつぶすフォールバック背景。
+  2. `is_lock` かつ `tex_uploaded` なアイテムだけを `(0, 0, out_w, out_h)` にテクスチャ描画。
+  3. スクリーンショット要求があれば保存し、swap → `ts_server_complete_frame_callbacks` → `ts_server_flush_clients` を実行（`complete_frame_callbacks` 内で `ts_session_lock_after_present` も走る）。
+  - 通常の toplevel・layer-shell（bottom/top/overlay とも）・popup・サブサーフェス・IME 候補窓・DND アイコン・`draw_software_cursor()`（クライアントカーソル・内蔵フォールバック矢印とも）を一切呼ばないため、ロック面が未コミットの間もクライアント死亡直後も情報漏れなく黒画面になる。
+- **ロック中の入力ルーティング**:
+  - `focus_window` はロック中に role 7 以外の `id` を拒否する。`nested_on_key` は WM バインディング（`Alt+Q`・`Alt+V` 等）・IME 変換・モード遷移をすべて迂回して `shim.ts_keyboard_send_key_direct` で現在の `kb_focus_id`（ロック面）へ直接 `wl_keyboard.key` を送る（Ctrl+Alt+Q の非常停止のみ残す）。`nested_on_mods` も修飾キー状態をロック面へそのまま送る。
+  - ポインタは `nested_on_ptr_motion` でロック面 ID（`find_lock_surface_id`、優先的に `tex_uploaded` な面）へ全面 `(0,0)` 基準で motion を送り、`nested_on_ptr_button` も通常窓の `focus_window`・popup dismiss をスキップしてボタンを送る。`nested_on_ptr_axis` はロック中は無視する。
+  - `on_surface_destroyed` はロック中に破棄対象を除去したあと `wm.tree_remove` や通常窓へのフォーカス再割当・`apply_layout` を行わず、別のロック面が残っていればそこへフォーカスを移して redraw する。
+- **ロック解除後の復元**: `on_lock_change_cb(locked=0)` で `session_locked` を解除し、ロック前に退避した `saved_focus_before_lock` の窓がまだマップ済みなら `focus_window` でキーボードフォーカスとアクティブ枠を戻す。ロック面が後から `wl_surface.destroy` された場合も通常の破棄経路に乗る（タイルツリーには入っていないため `tree_remove` は無害）。
+
+### 17.3 `wl_data_device` ドラッグ＆ドロップ（DND）
+
+- **実装場所と C／Odin の分担**: プロトコル検証・リソース生成破棄・action 交渉・`enter`/`leave`/`motion`/`drop` 送信は `c_shim/data_shim.c` に実装し、`ts_pointer_send_motion` / `ts_pointer_send_button`（`server_shim.c`）から `ts_data_device_on_pointer_motion` / `ts_data_device_on_pointer_button` へフックする。Odin はアイコンのテクスチャ管理・最前面描画（通常窓・ポップアップの上、ソフトウェアカーソルの下）・テストオーケストレーション・純粋交渉ロジックの単体テストを担う。直近のボタン押下 serial は `ts_pointer_send_button` が `wl_display_next_serial` した値を `s->last_button_serial` に保存する。
+- **`start_drag` の検証とエラー**:
+  - セッションロック中（`session_lock_latched`）は DND を開始しない（ログのみで無視）。
+  - `origin` が NULL または送信元クライアントの surface でない場合は `WL_DISPLAY_ERROR_INVALID_OBJECT` を post する。
+  - `source` が非 NULL なら、同一クライアント・プライマリセレクションではないこと・alive であることを確認し、**`ds->used` が 1 なら `WL_DATA_DEVICE_ERROR_USED_SOURCE` を post する**（1 回使った source の再使用禁止を厳密化）。これに合わせて既存の `set_selection` にも `src->used` チェックと `src->used = 1` を追加し、`set_selection` と `start_drag` のどちらで先に使われた source も再利用不可とした（`dndused` モードが検証）。
+  - `icon` が非 NULL なら同一クライアントの surface であることと `sc->role == 0` を検証し、既に別ロール（xdg_toplevel 等）が付いていれば `WL_DATA_DEVICE_ERROR_ROLE` を post する（`dndbad` モードが検証）。合格した icon surface には `TS_ROLE_DND_ICON = 8` を設定し `sub_parent` を外す。
+  - `start_drag` 開始時に進行中の DND があれば既存ドラッグをキャンセルしてから新しいドラッグ状態（`dnd_active=1`・`dnd_source`・`dnd_origin_id`・`dnd_icon_id`・`dnd_source_actions`）を初期化する。
+- **ポインタ追従と対象 surface 遷移**:
+  - `ts_data_device_on_pointer_motion` は `dnd_active` 中のみ働く。まず DND 対象候補を絞り込む：icon・カーソル面を除外し、ドラッグ元 `source` がある場合は**別クライアントの surface のみ**を対象とする（自クライアント内のオリジン面には DND を進入させない。source が NULL の `start_drag` のみ自クライアントを許可）。
+  - 対象面が切り替わるときは、以前の対象面に `leave` を送り以前の `offer` リソースをサーバー側で破棄してから、新しい対象面のクライアントが持つ非 primary の `wl_data_device` を探して `offer_create` で `wl_data_offer` を作る。
+  - **イベント送信順序の修正**: 最初の実装では `wl_data_device_send_enter` を MIME `offer` イベントより先に呼んでいたため、クライアント側で `enter` のハンドラが先に走り `offer` オブジェクトを正しく識別できず MIME 文字列（`offer` イベント）が後から届いて `enter` 内で確認できない不具合があった。Wayland 仕様どおり **`data_offer` → 各 MIME の `offer` → `source_actions`（offer version ≥ 3）→ `enter`** の順に送信するよう修正し、クライアントは `enter` 内で即座に `accept` と `set_actions` を呼べるようになった。同じ対象面内の移動では `wl_data_device_send_motion` を送る。
+- **DND アイコンの表示**: `wl_surface.offset(dx, dy)`（従来 `surface_handle_offset` は no-op だった）で `icon_dx`・`icon_dy` を保存するようにし、`ts_dnd_get_icon` が `ptr_last_screen_x/y + icon_dx/dy` を返す。Odin の `redraw_callback` では DND アクティブ時に icon surface のテクスチャをその座標へ（`is_dnd_icon` なのでタイルツリーや通常窓のヒットテストには入らず）64×64 等のサイズで描く。
+- **drop・finish・cancel の遷移**:
+  - ドラッグ中のボタンイベントは通常の `wl_pointer` 経路へは流さず DND ハンドラで消費する。左ボタン（`0x110`）の release で `dnd_perform_drop` を実行する。
+  - ターゲット surface に `enter` 済みのとき: `s->dnd_dropped = 1`・`dnd_drop_total++` とし、ソースへ `wl_data_source_send_dnd_drop_performed`（v3+）・ターゲットへ `wl_data_device_send_drop` を送る。その後ターゲットが `wl_data_offer.finish` を呼ぶと（または drop 後に offer が破棄されると）、`dnd_complete_success` がソースへ `action` と `dnd_finished` を送ってドラッグ状態をクリーンアップし `dnd_completed_total++` する。
+  - ターゲット外でのボタン解放、ドラッグ中の別ボタン押下、`offer.finish` を伴わないキャンセル、ソース破棄、オリジン面破棄、またはセッションロック開始は `dnd_cancel_internal` へ入り、`dnd_active` 等の内部フィールドを先にクリアしてから（再入安全のため）ターゲットへ `leave`・`offer` 破棄・ソースへ `cancelled`（`notify_source` 時）を送り `dnd_cancelled_total` を加算する。`dnd_target_dev` が破棄された場合も `device_on_destroy` でターゲット参照と `dnd_offer` をクリアする。
+  - 不正な `offer.finish`（`dnd_dropped` 前の呼び出し）は `WL_DATA_OFFER_ERROR_INVALID_FINISH` を post する。`wl_data_source.set_actions` と `wl_data_offer.set_actions` は `COPY|MOVE|ASK` 以外のビットを含むマスクを `INVALID_ACTION_MASK`、不正な preferred action 値を `INVALID_ACTION` として拒否する。`offer.accept` で `mime_type` が NULL の場合にソースへ `target` イベントを送らないようガードも追加した。
+  - **action ネゴシエーションの純粋ロジック**: C 側 `dnd_negotiate_action` と同じ規則を `src/scene/lock_dnd_policy.odin` の `dnd_negotiate_action_pure` に実装し、`set_actions` で target から preferred と action mask を受け取ったら `dnd_action = dnd_negotiate_action(source_actions, offer_actions, preferred)` を計算してソース・オファー双方へ v3 の `action` イベントを送る。規則は「preferred が `avail = source & target` に含まれるなら preferred → なければ `COPY` → `MOVE` → `ASK` の優先順位で `avail` から 1 つ選択 → どれも無ければ `NONE`」。
+
+### 17.4 公開用 `CONTRIBUTING.md` の内容
+
+- 公開リポジトリ（<https://github.com/Keychrom/tessera>）向けにリポジトリルートへ英語の `CONTRIBUTING.md` を新規作成した（UTF-8・LF・BOM 無し）。主な内容:
+  - **プロジェクト原則**: `wlroots`／Smithay 不使用、C シムはプロトコル処理・Odin はポリシー、surface ロール不変、拒否コミット時もフレームコールバックを必ず流す、全リソースに破棄リスナーを付ける、セッションロックのセキュリティ境界、実機 TTY 未検証の正直な記載。
+  - **リポジトリ構成・依存関係とビルド手順**、nested・`--socket` 指定での実行方法。
+  - **テスト要件**: 4 パッケージの `odin test`、全マイルストーンセルフテスト（`--self-test`・`--m3-test`・`--m3b-test`（`--fcitx` 含む）・`--m5-test`・`--m6-test`・`--m7-test`・`--m8-test`）のコマンド、専用ソケット名の使用・旧プロセス掃除・PPM の目視確認・テスト基準を緩めないこと、`install.sh` の `DESTDIR` ステージングと `bash -n`・実行権限（`100755`）確認手順。
+  - **コーディングスタイル**: LF・UTF-8（BOM 無し）、C の `ts_` 接頭辞と `static`、Odin の `snake_case`、公開ヘッダー（`server_shim.h`＋`src/shim/server.odin`）と内部ヘッダー（`shim_internal.h`）の使い分け、ログ接頭辞、コミット件名規約。
+  - **新規 Wayland プロトコル追加の 8 ステップ手順**（XML 同梱と `THIRD_PARTY_NOTICES`・`build.sh` scanner/リンク・shim の global bind と role/リソース検証・`server_shim.c` の commit/destroy 統合・Odin FFI とタイルツリー非参加・描画とポインタ振り分けと純粋単体テスト・`tests/mX_client.c` と `--mX-test`・`DESIGN.md`／`README.md` 更新）と **PR チェックリスト**。
+
+### 17.5 M8 の検証結果
+
+- **単体テスト（すべて rc=0・PASS）**: `src/wm`（15 件）・`src/config`（5 件）・`src/anim`（2 件）・`src/scene`（10 件、M8 で追加した `lock_dnd_policy_test.odin` の action 交渉・ロック描画／フォーカス判定 2 件を含む）の合計 **32 件**がすべて成功。
+- **M8 統合テスト（`--m8-test`、終了コード 0・`[self-test] PASS`）**:
+  - **DND エラー拒否**: `dndbad` が `ROLE` エラー（`WL_DATA_DEVICE_ERROR_ROLE`）を、`dndused` が `USED_SOURCE` エラー（`WL_DATA_DEVICE_ERROR_USED_SOURCE`）を受けて切断され、残る通常マップ窓が `dndsrc`（400×300）と `dnddst`（360×280）の **2 枚のみ**であることを確認。2 窓の論理配置（テスト内でスプリングを収束させた後のスクリーン矩形）はリランごとにスタック順が入れ替わり得るが、実行時の `window_screen_rect` から中心座標を取得するためどちらの並びでも安定して動作する。
+  - **DND ドラッグ・アイコン・ドロップ完了**: `dndsrc` 窓中心の左ボタン押下で `start_drag`（アイコン `role=8`、サイズ 64×64）が始まり、ターゲット中心へポインタ移動すると `[dnd] enter target` とともに `dst` ログで `M8_DND_ENTER`・`mime_ok=1` を確認。保存した `/tmp/m8_1_dnd_drag.ppm` ではターゲット上の icon 位置（テストでは `dst_x+42, dst_y+42`＝アイコン内部右下余白）のピクセルがシアン系 `(0,229,255)` であることを確認し、PNG 化して赤窓・緑窓とカーソル直下のシアン四角を目視確認した。左ボタン release で `drop` → `offer.finish` → `dnd_finished` が通り、`dnd_active=0`・`dnd_completed_count=1`・`dnd_drop_count=1`・ソースログ `M8_DND_FINISHED`・宛先ログ `M8_DND_DROP` を満たした。
+  - **セッションロック表示と完全遮断**: `lock` クライアントが `M8_LOCKED_EVENT` と `M8_LOCK_SURFACE_MAPPED`（`out_w × out_h`）を出力し、ロックサーフェス（role 7）のテクスチャがアップロードされることを確認。`/tmp/m8_2_lock_screen.ppm` で `(20,20)`＝`(16,64,224)`（青）、`(230,230)`＝`(0,255,64)`（緑パッチ）、通常窓の位置（例 `(368,40)` または `(1012,40)`）＝`(16,64,224)` となり、通常窓・カーソルが一切描かれていないことをピクセル確認。PNG でも全面青＋緑パッチのみであることを目視確認した。
+  - **ロック面キー入力による解除と通常窓復元**: ロック面へ `KEY_SPACE`（`key=57`）を送るとロッククライアントの `kb_key` が `M8_LOCK_KEY_RECEIVED` → `unlock_and_destroy` を実行して `M8_UNLOCK_SENT` を出力し、サーバー側で `session_lock_completed_total` が `1`・`ts_session_lock_is_locked=0` になった。ロック面を破棄して通常窓の描画に戻った後の `/tmp/m8_3_after_unlock.ppm` で `dndsrc` 窓中心（マップ直後の赤 `0xffd02828` により `(208,40,40)`）が復帰していることをピクセルと PNG 目視の両方で確認した。
+  - **ロック系プロトコルエラー拒否**: 最後に起動した `lockcommit`（初回 `ack_configure` 前 commit）と `locknull`（`ack_configure` 後にバッファを attach せず commit）がそれぞれプロトコルエラー（`commit_before_first_ack`・`null_buffer`）で切断され、未確定ロックが `lock_res_dtor` によって安全にキャンセルされて通常画面に戻ることをログで確認した。
+- **回帰テスト（8 本すべて PASS・終了コード 0）**: 新規 `--m8-test` に加え、既存の `--m7-test`・`--self-test --spawn-foot`・`--m3-test --config /tmp/tessera-m3-test.toml`・`--m3b-test`・`--m3b-test --fcitx`（実 fcitx5+mozc）・`--m5-test`・`--m6-test` がすべて PASS。`bash -n scripts/install.sh assets/tessera-session` と `DESTDIR` ステージング（`Exec=/usr/local/bin/tessera-session`）も確認済み。
+
+### 17.6 M8 の制約・残課題
+
+- **単一出力前提のロック**: `configure` は現在の `s->out_w × s->out_h` を使い、ロック中の出力ホットプラグ（新規 `wl_output` の追加・解像度変更に追随する `configure` の再送や複数出力分の `get_lock_surface` 管理）は行わない。物理マルチモニター環境で使う場合は出力ごとのロック面管理と `wl_output` リスナーの拡張が必要。
+- **ロック中の入力経路の制約**: ロック面のキーボード・ポインタは libwayland-server の通常 seat リソース経由で送っている。ロック面が破棄された後の空間クリックや `surface_destroy` 後のフォーカス再取得（同じクライアントが新しいロック面を作り直す場合の追跡）は最小限のフォールバックのみで、物理 TTY（libinput 経由のフルキー入力）でのロック画面検証は未実施である。
+- **DND のデータ転送・MIME 処理の深い検証は未実施**: 本マイルストーンでは `enter`・`accept`・`set_actions`・`motion`・`leave`・`drop`・`offer.finish`・`dnd_finished`・`cancelled` のプロトコル遷移と icon 描画を検証しており、ターゲットが `wl_data_offer.receive(mime, fd)` で要求した実データ（テキスト本文）のパイプ経由の読み書き・ソース側 `send` ハンドラの実装完了確認まではセルフテストに含めていない（`data_shim.c` の `offer_receive` は既存のソース送信手続きに委譲する）。`wl_data_device.start_drag` に渡される `serial` の厳密な直近イベント照合（`wl_display_get_serial` ベースの有効期限検査）も未実装で、権威ある serial がない場合の扱いは今後の課題。
+- **DND のタッチ・キーボード起因のドラッグ、ドラッグ中のポインタカーソル形状の指定**: マウス（左ボタン）ベースの DND のみを想定しており、タッチによるドラッグ（`wl_touch`）や `wl_data_offer` の preferred action が `ASK` のときのモーダル選択 UI は未実装。DND 中は通常のポインタカーソル画像のクライアント更新を抑制してコンポジターのカーソルとアイコンだけを表示している。
+- **実機 TTY でのロック・DND**: WSLg（nested バックエンド＋ソフトウェア GL）での検証のみ実施しており、実機 DRM/KMS・libinput 環境での画面ロックと物理キーボードによる解除は実機検証課題に残る。
