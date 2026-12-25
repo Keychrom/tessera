@@ -27,6 +27,9 @@ compositors (such as LieraOS/odin-compositor or niri) is copied or translated.
      Copyright © 2015, 2016 Jan Arne Petersen
      Copyright © 2017, 2018 Red Hat, Inc.
      Copyright © 2018 Purism SPC
+   - protocols/linux-dmabuf-v1.xml (zwp_linux_dmabuf_v1 / zwp_linux_buffer_params_v1)
+     License: MIT (license text and copyright list are in the XML <copyright> element)
+     Copyright © 2014, 2015 Collabora, Ltd.
    - protocols/xdg-output-unstable-v1.xml (zxdg_output_manager_v1)
      License: MIT (license text is in the XML <copyright> element)
      Copyright © 2017 Red Hat Inc.

@@ -175,6 +175,12 @@ foreign shim_lib {
     ts_nested_mod_active :: proc(n: rawptr, which: c.int) -> c.int ---
     ts_nested_destroy :: proc(n: rawptr) ---
 
+    ts_dmabuf_import_to_texture :: proc(s: rawptr, surface_id: u64, out_w, out_h: ^i32, out_format: ^u32, out_vflip: ^i32) -> u32 ---
+    ts_surface_copy_dmabuf_pixels :: proc(s: rawptr, surface_id: u64, out_pixels: [^]u32, out_cap: c.size_t, out_w, out_h: ^i32, out_format: ^u32, out_vflip: ^i32) -> c.int ---
+    ts_surface_is_dmabuf_current :: proc(s: rawptr, surface_id: u64) -> c.int ---
+    ts_dmabuf_gpu_import_count :: proc(s: rawptr) -> c.int ---
+    ts_dmabuf_mmap_import_count :: proc(s: rawptr) -> c.int ---
+    ts_dmabuf_created_count :: proc(s: rawptr) -> c.int ---
     ts_positioner_compute :: proc(size_wh: [^]i32, anchor_xywh: [^]i32, anchor: u32, gravity: u32, adj: u32, offset_x: i32, offset_y: i32, parent_w: i32, parent_h: i32, out_x: ^i32, out_y: ^i32, out_w: ^i32, out_h: ^i32) -> c.int ---
 }
 

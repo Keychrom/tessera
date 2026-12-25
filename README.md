@@ -7,8 +7,8 @@
 - 言語・描画: **Odin** ＋ **OpenGL ES 3（GLSL ES 3.00）**（C シム最小限併用）
 - 設計の正本: [`DESIGN.md`](./DESIGN.md)
 
-> **Status: M5（2パス FBO シェーダー・空間カメラ Overview・Layout_Edit・Grid）＋ M4（TTY バックエンド実装・ビルド／診断確認済み、実機未検証）＋ Waybar・Quickshell 対応 — まだ開発初期**
-> 既存の Wayland セッション内に `tessera` の窓を開き、その中で複数の `foot` がマスター／スタック・BSP・モノクルのツリー配置で並び、スプリングによる位置・サイズ補間・モード操作・ポップアップ表示に加えて、TOML 設定ファイルのライブリロード、layer-shell（外部パネル・壁紙）、クリップボードとプライマリセレクションによるコピペ、サブサーフェス合成、`text-input-v3` ＋ `input-method-v2` による fcitx5 日本語入力に加え、M5 の 2 パス FBO シェーダー効果（角丸・ブラー・フェード）、`Alt+V` の空間カメラ Overview（俯瞰）、`Alt+L` の Layout_Edit モード、`Alt+G` の Grid 配置が動く段階です。**日常の実用環境で使える状態ではありません**。`--backend tty` による TTY 直接起動（libseat + DRM atomic + GBM + libinput）を実装しましたが、開発環境が WSL（実 DRM コネクタ・物理入力なし）のため **実機 TTY 上の動作は未検証**です。dmabuf・XWayland も未実装です。
+> **Status: M6（`zwp_linux_dmabuf_v1` dmabuf 取り込み）＋ M5（2パス FBO シェーダー・空間カメラ Overview・Layout_Edit・Grid）＋ M4（TTY バックエンド実装・ビルド／診断確認済み、実機未検証）＋ Waybar・Quickshell 対応 — まだ開発初期**
+> 既存の Wayland セッション内に `tessera` の窓を開き、その中で複数の `foot` がマスター／スタック・BSP・モノクルのツリー配置で並び、スプリングによる位置・サイズ補間・モード操作・ポップアップ表示に加えて、TOML 設定ファイルのライブリロード、layer-shell（外部パネル・壁紙）、クリップボードとプライマリセレクションによるコピペ、サブサーフェス合成、`text-input-v3` ＋ `input-method-v2` による fcitx5 日本語入力に加え、M5 の 2 パス FBO シェーダー効果（角丸・ブラー・フェード）、`Alt+V` の空間カメラ Overview（俯瞰）、`Alt+L` の Layout_Edit モード、`Alt+G` の Grid 配置、そして M6 の `zwp_linux_dmabuf_v1`（v3、LINEAR 修飾子・ARGB8888/XRGB8888）による dmabuf バッファの EGLImage GPU 取り込みが動く段階です。**日常の実用環境で使える状態ではありません**。`--backend tty` による TTY 直接起動（libseat + DRM atomic + GBM + libinput）を実装しましたが、開発環境が WSL（実 DRM コネクタ・物理入力なし）のため **実機 TTY 上の動作は未検証**です。dmabuf のタイル化 modifier／マルチプレーン YUV・`wl_drm`・XWayland は未対応です。
 
 ---
 
@@ -20,7 +20,7 @@ It does **not** use `wlroots` or `Smithay`: protocol semantics, SHM surface mana
 ### Milestone M2 (Tiling & Springs, on top of M1)
 
 - Runs inside an existing Wayland session (`XDG_RUNTIME_DIR` / `WAYLAND_DISPLAY`) as a regular `xdg_toplevel` window backed by `wl_egl_window` + EGL/GLES3.
-- Exposes its own Wayland socket with `wl_compositor` (v4), `wl_output` (v3), `wl_seat` (v7, keyboard + pointer), `wl_shm` (internal `libwayland-server`), `xdg_wm_base` (v5, with ping/pong liveness check), `zxdg_decoration_manager_v1` (client-side decoration), `wl_subcompositor` (v1, sync/desync subsurfaces), `zwlr_layer_shell_v1` (v5), `wl_data_device_manager` (v3), and `zwp_primary_selection_device_manager_v1` (v1).
+- Exposes its own Wayland socket with `wl_compositor` (v4), `wl_output` (v3), `wl_seat` (v7, keyboard + pointer), `wl_shm` (internal `libwayland-server`), `xdg_wm_base` (v5, with ping/pong liveness check), `zxdg_decoration_manager_v1` (client-side decoration), `wl_subcompositor` (v1, sync/desync subsurfaces), `zwlr_layer_shell_v1` (v5), `wl_data_device_manager` (v3), `zwp_primary_selection_device_manager_v1` (v1), and `zwp_linux_dmabuf_v1` (v3, ARGB8888/XRGB8888 with `DRM_FORMAT_MOD_LINEAR`).
 - **Container tree (`src/wm/tree.odin`)**: pure Odin binary tree with `Split_Dir` (`Horizontal` / `Vertical`) and `ratio` per branch, removal collapsing, directional focus (`focus_in_direction`), tree move/swap (`tree_move_focused` / `tree_swap_leaves`) and subtree ratio resizing (`tree_resize_focused`).
 - **Layouts**: `Master_Stack` (default, `master_ratio` adjustable), `Monocle` (`Alt+M`), pure-tree **BSP** (`Alt+B`), and **Grid** (`Alt+G`, near-square row-major cells).
 - **M5 additions**: 2-pass offscreen FBO compositing with rounded-corner SDF mask, optional 9-tap blur and open-fade (`[effects]` section, `enabled = false` falls back to direct 1-pass blitting); spatial `Camera` (`src/scene/camera.odin`) with inverse-transform pointer mapping and spring-animated `Overview` (`Alt+V`); branch-ratio `Layout_Edit` mode (`Alt+L`); four mode colors (Normal cyan, Move_Resize amber, Overview violet, Layout_Edit green).
@@ -71,11 +71,18 @@ It does **not** use `wlroots` or `Smithay`: protocol semantics, SHM surface mana
 
 The self-test starts 3 `foot` instances and verifies container-tree leaves and Master_Stack mapping, keyboard delivery, spring interpolation toward Monocle targets, `Alt+B` BSP switching, `Move_Resize` entry (`Alt+R`), resize/move actions and `Esc` exit, popup mapping + outside-click dismissal via `tests/popup_client.c` (`popup_done`, exit code 0), `Alt+Q` closing one window (leaving 2 toplevels and 2 tree leaves), and clean shutdown (socket removed, no leftover processes, exit code 0).
 
-### Known limitations (M3a)
+### Milestone M6 (GPU dmabuf import)
 
-- **SHM buffers only**: `wl_drm` / `zwp_linux_dmabuf_v1` are intentionally **not advertised**. SHM pixels are copied into CPU memory on commit and uploaded via `glTexImage2D`. Size interpolation scales the last committed texture until the client's new size commits (font-cell rounding means buffer size can be slightly smaller than tile target).
-- **Subsurfaces**: subsurface buffers are released immediately and not yet composited. Popups use `on_popup_created` relative coordinates and `reposition`; grab-based stacking across nested multi-level popups is minimal.
-- **Unimplemented**: drag-and-drop (`start_drag`), IME (`text-input-v3` / `input-method-v2`, targeted for M3b), subsurface compositing (M3b), server-side cursors, XWayland, and the TTY/DRM backend.
+- **`zwp_linux_dmabuf_v1` (v3, `c_shim/dmabuf_shim.c`)**: supports both async `create` (with `created`/`failed` events) and v2 `create_immed`, plus v3 `modifier` events. Advertises only `DRM_FORMAT_ARGB8888` and `DRM_FORMAT_XRGB8888` with `DRM_FORMAT_MOD_LINEAR` (single-plane only).
+- **GPU zero-copy import**: on `wl_surface.commit`, dmabuf-backed `wl_buffer`s are imported via `eglCreateImageKHR` (`EGL_LINUX_DMA_BUF_EXT`) and bound to a GLES2 texture with `glEGLImageTargetTexture2DOES`. The dmabuf `wl_buffer` is kept referenced until the next commit replaces it so texture-backed memory cannot be overwritten by the client.
+- **Fallbacks and flags**: if EGLImage import is unavailable, a CPU `mmap` copy fallback uploads via `glTexImage2D` (LINEAR only). `Y_INVERT` flags are handled via texture UV flipping (`scene.tex_uv_rect`), applied to both 2-pass FBO and 1-pass direct paths.
+- **Spec-compliant validation**: unsupported modifiers on `create` emit the non-fatal `failed` event (and `INVALID_WL_BUFFER` on `create_immed`); bad fourcc, interlaced flags, bad dimensions/stride/plane count raise fatal protocol errors; plane fds passed to `add` are always closed (including on errors).
+
+### Known limitations (updated at M6)
+
+- **dmabuf scope**: `zwp_linux_dmabuf_v1` is advertised at v3 (no v4 `dmabuf_feedback`), LINEAR modifier only, and only for `ARGB8888`/`XRGB8888` single-plane buffers. Tiled/compressed modifiers, YUV multi-plane formats, and legacy `wl_drm` are **not supported**. NVIDIA proprietary drivers, multi-GPU, and HDR remain out of scope. Real TTY/KMS operation on physical GPUs is still untested in our WSL environment.
+- **SHM fallback & scaling**: SHM pixels are copied into CPU memory on commit and uploaded via `glTexImage2D`. Size interpolation scales the last committed texture until the client's new size commits.
+- **Unimplemented / partial**: drag-and-drop (`start_drag`), server-side cursors (client-side cursor surfaces only), XWayland, fraction-scale (fractional scaling of scale=1 client buffers is limited), and blur-behind (current blur is a 9-tap blur of the window content itself).
 
 ---
 
@@ -95,6 +102,7 @@ wlroots も Smithay も使わず、Wayland プロトコルの意味論・合成�
 - **ポインタのルーティング**: 画面上の見た目の矩形（スプリング中の位置を含む）でヒットテストを行い、ポップアップを優先しつつサーフェスローカル座標に変換して `enter` / `motion` / `button` / `axis` を送ります。
 - **TOML 設定とライブリロード（M3a）**: `gap`、`master_ratio`、`layout`、バネの `stiffness` / `damping`、`enabled`（アニメーション切替）、`border_width`、`focus_border_color`、`modifier.key`（`Alt` / `Super`）、`[[bindings]]` の `spawn` を設定ファイルから変更できます。保存の監視（400ms 間隔の mtime チェック）と `SIGHUP` で再読込し、構文エラーや値域外（例: `gap = 9999`）のときは前の設定を維持します。
 - **M5（2パス FBO・空間カメラ Overview・Grid・Layout_Edit）**: 窓ごとに一度オフスクリーン FBO へ描いてから専用シェーダーで画面へ合成する 2 パス描画（SDF 角丸・任意の 9 タップブラー・open 時のフェード＆スケール）を追加しました。`[effects] enabled = false` にすれば従来の直接 1 パス描画だけになります。`Alt+V` の Overview ではカメラが引いて全窓を俯瞰し、非選択窓を少し暗くして選択中の窓を紫の枠線で強調します（`hjkl`／矢印で選択移動、`Enter`／クリック／`Alt+V` で確定、`Esc` でキャンセル）。`Alt+L` の Layout_Edit では緑の枠線が付き、`h/j/k/l`（修飾キーなし）で分割比率を直接編集できます。`Alt+G` で Grid（近方形の格子配置）とマスター／スタックを切り替えられます。 `waybar` などの外部バーや壁紙クライアント向けに `zwlr_layer_shell_v1` を実装しています。4 レイヤー（`background` / `bottom` / `top` / `overlay`）、アンカー指定のサイズ決定、`set_exclusive_zone` によるタイル用の利用可能領域（usable area）の縮小、初回 `configure` と `ack_configure` の同期に対応しています。layer 窓はタイルツリーに入りません。
+- **M6（GPU dmabuf 取り込み `zwp_linux_dmabuf_v1`）**: dmabuf ベースの `wl_buffer` をコンポジターで受け取り、`eglCreateImageKHR`（`EGL_LINUX_DMA_BUF_EXT`）→ `glEGLImageTargetTexture2DOES` で GLES テクスチャへゼロコピー取り込みします（非対応環境では `mmap` コピーにフォールバック）。v3 プロトコル（`create`／`create_immed`・`modifier` イベント）を公開し、フォーマットは `ARGB8888`／`XRGB8888`、修飾子は `LINEAR` のみを広告します。`Y_INVERT` フラグの上下反転補正や、非対応 modifier の非致命 `failed` 通知・不正パラメータのプロトコルエラー拒否も実装しています。タイル化 modifier・YUV マルチプレーン・旧 `wl_drm` は未対応です。
 - **コピペ・プライマリセレクション（M3a）**: `wl_data_device`（`text/plain` 等）と `zwp_primary_selection`（中クリック貼り付け用）の両方に対応し、通常のテキストクリップボード操作が動きます（ドラッグ＆ドロップは未対応）。
 
 ### ライセンスと参考実装のルール
@@ -241,6 +249,14 @@ open_fade = true          # 新規窓のフェード＆スケール補間
 
 注意: 現状の `blur` は窓コンテンツ自体をぼかす簡易シェーダーであり、背後の窓や壁紙をぼかす blur-behind ではありません。また Overview では窓をワークスペース領域に収まるよう縮小表示するため、文字は縮小分だけ小さく表示されます。
 
+### M6 の自動セルフテスト（dmabuf GPU 取り込み）
+
+```bash
+./build/tessera --socket tessera-m6test --m6-test
+```
+
+`tests/m6_dmabuf_client.c`（`memfd_create` によるテストパターン dmabuf）を 5 モード（`create`・`create_immed`・`Y_INVERT` 付き・未対応 modifier での `failed` 期待・不正 fourcc でのプロトコルエラー拒否）で同時起動し、少なくとも 3 窓が GPU（EGLImage）経路でテクスチャ化されたこと（`gpu_imports >= 3`）、2 パス FBO 描画・`[effects] enabled = false` の 1 パス直描き・Overview カメラのそれぞれで正しく描けることを検証して `[self-test] PASS` を出します。検証画像は `/tmp/m6_1_dmabuf_effects.ppm`・`/tmp/m6_2_dmabuf_no_effects.ppm`・`/tmp/m6_3_dmabuf_overview.ppm` に保存されます。
+
 ### TTY バックエンドでの実行（`--backend tty`、実機未検証）
 
 実機の TTY コンソール（`chvt` で切り替えた VT 上）から直接起動する場合：
@@ -275,7 +291,8 @@ WAYLAND_DISPLAY=tessera-0 quickshell -p /path/to/shell.qml
 | M2 | コンテナツリー・モード操作・バネ物理の統合・ポップアップ表示（現在ここ・完了） |
 | M3a | TOML 設定とライブリロード・layer-shell・コピペ（data-device / primary-selection）（完了） |
 | M3b | 日本語 IME（text-input-v3 / input-method-v2 / virtual-keyboard-v1、fcitx5＋mozc 検証済み）・サブサーフェス合成（現在ここ・完了） |
-| M4 | TTY 実機バックエンド（libseat + DRM + GBM + libinput）実装・`--backend tty`（現在ここ。実機 KMS 検証・dmabuf・公開用整備は残課題） |
+| M4 | TTY 実機バックエンド（libseat + DRM + GBM + libinput）実装・`--backend tty`（完了。実機 KMS 検証は残課題） |
 | M5 | 2パスシェーダー・空間カメラ Overview・Grid・Layout_Edit の本実装（完了。効果の設定切替対応） |
+| M6 | `zwp_linux_dmabuf_v1`（v3・LINEAR）と EGLImage GPU 取り込み・mmap フォールバック（完了。実機 TTY 上での検証・modifier 拡張は残課題） |
 
 詳細は [`DESIGN.md`](./DESIGN.md) を参照してください。

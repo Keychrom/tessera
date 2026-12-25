@@ -34,7 +34,8 @@ TI3_XML="$XML_ROOT/unstable/text-input/text-input-unstable-v3.xml"
 IM2_XML="$ROOT_DIR/protocols/input-method-unstable-v2.xml"
 VK1_XML="$ROOT_DIR/protocols/virtual-keyboard-unstable-v1.xml"
 XDO_XML="$ROOT_DIR/protocols/xdg-output-unstable-v1.xml"
-if [[ ! -f "$XDG_XML" || ! -f "$DECO_XML" || ! -f "$PS_XML" || ! -f "$LAYER_XML" || ! -f "$TI3_XML" || ! -f "$IM2_XML" || ! -f "$VK1_XML" || ! -f "$XDO_XML" ]]; then
+DM_BUF_XML="$ROOT_DIR/protocols/linux-dmabuf-v1.xml"
+if [[ ! -f "$XDG_XML" || ! -f "$DECO_XML" || ! -f "$PS_XML" || ! -f "$LAYER_XML" || ! -f "$TI3_XML" || ! -f "$IM2_XML" || ! -f "$VK1_XML" || ! -f "$XDO_XML" || ! -f "$DM_BUF_XML" ]]; then
     echo "error: protocol XML not found under $XML_ROOT (install wayland-protocols)" >&2
     exit 1
 fi
@@ -69,16 +70,19 @@ wayland-scanner client-header "$XDO_XML"   "$GEN_DIR/xdg-output-client-protocol.
 wayland-scanner server-header "$VK1_XML"   "$GEN_DIR/virtual-keyboard-unstable-v1-server-protocol.h"
 wayland-scanner private-code  "$VK1_XML"   "$GEN_DIR/virtual-keyboard-unstable-v1-protocol.c"
 wayland-scanner client-header "$VK1_XML"   "$GEN_DIR/virtual-keyboard-unstable-v1-client-protocol.h"
+wayland-scanner server-header "$DM_BUF_XML" "$GEN_DIR/linux-dmabuf-v1-server-protocol.h"
+wayland-scanner private-code  "$DM_BUF_XML" "$GEN_DIR/linux-dmabuf-v1-protocol.c"
+wayland-scanner client-header "$DM_BUF_XML" "$GEN_DIR/linux-dmabuf-v1-client-protocol.h"
 
 echo "[2/3] Compiling C shim..."
 CFLAGS=(-O2 -Wall -Wextra -Wno-unused-parameter -fPIC -I"$ROOT_DIR/c_shim" -I"$GEN_DIR" $(pkg-config --cflags "${ALL_PKGS[@]}"))
 OBJS=()
-for src in server_shim.c xdg_shim.c nested_shim.c data_shim.c layer_shell.c subsurface_shim.c ime_shim.c xdg_output_shim.c tty_shim.c; do
+for src in server_shim.c xdg_shim.c nested_shim.c data_shim.c layer_shell.c subsurface_shim.c ime_shim.c xdg_output_shim.c tty_shim.c dmabuf_shim.c; do
     obj="$BUILD_DIR/${src%.c}.o"
     clang "${CFLAGS[@]}" -c "$ROOT_DIR/c_shim/$src" -o "$obj"
     OBJS+=("$obj")
 done
-for gen in xdg-shell-protocol.c xdg-decoration-protocol.c primary-selection-protocol.c wlr-layer-shell-protocol.c text-input-unstable-v3-protocol.c input-method-unstable-v2-protocol.c virtual-keyboard-unstable-v1-protocol.c xdg-output-protocol.c; do
+for gen in xdg-shell-protocol.c xdg-decoration-protocol.c primary-selection-protocol.c wlr-layer-shell-protocol.c text-input-unstable-v3-protocol.c input-method-unstable-v2-protocol.c virtual-keyboard-unstable-v1-protocol.c xdg-output-protocol.c linux-dmabuf-v1-protocol.c; do
     obj="$BUILD_DIR/${gen%.c}.o"
     clang "${CFLAGS[@]}" -c "$GEN_DIR/$gen" -o "$obj"
     OBJS+=("$obj")
@@ -118,6 +122,11 @@ if [[ -f "$ROOT_DIR/tests/m3b_client.c" ]]; then
         "$BUILD_DIR/input-method-unstable-v2-protocol.o" \
         -o "$BUILD_DIR/m3b_client" $(pkg-config --libs wayland-client) \
         ${TESSERA_EXTRA_LINK_FLAGS:-}
+fi
+
+if [[ -f "$ROOT_DIR/tests/m6_dmabuf_client.c" ]]; then
+    echo "[2e/3] Building M6 dmabuf test client..."
+    clang -O2 -Wall -Wno-unused-parameter "${EXTRA_SYSROOT[@]}" -I"$GEN_DIR" $(pkg-config --cflags wayland-client)         "$ROOT_DIR/tests/m6_dmabuf_client.c"         "$BUILD_DIR/linux-dmabuf-v1-protocol.o"         "$BUILD_DIR/xdg-shell-protocol.o"         -o "$BUILD_DIR/m6_dmabuf_client" $(pkg-config --libs wayland-client)         ${TESSERA_EXTRA_LINK_FLAGS:-}
 fi
 
 echo "[3/3] Building tessera (Odin)..."

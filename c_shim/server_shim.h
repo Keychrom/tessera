@@ -44,6 +44,24 @@ int ts_surface_copy_shm_pixels(ts_server *s, uint64_t surface_id,
 /* Called after Odin finishes updating current surface pixels. */
 void ts_surface_finish_frame(ts_server *s, uint64_t surface_id);
 
+/* M6: dmabuf buffer helpers (surface's current_buffer must hold a dmabuf wl_buffer).
+   GPU import creates a GLES texture via EGLImage (current EGL context required).
+   Returns GL texture id (>0) or 0 on failure. On success current_buffer is kept
+   referenced until replaced by the next commit (so the client cannot overwrite
+   texture-backed memory); mmap fallback releases current_buffer on success. */
+uint32_t ts_dmabuf_import_to_texture(ts_server *s, uint64_t surface_id,
+                                     int32_t *out_w, int32_t *out_h,
+                                     uint32_t *out_format, int32_t *out_vflip);
+/* CPU mmap fallback for linear dmabufs; same pixel/release semantics as ts_surface_copy_shm_pixels. */
+int ts_surface_copy_dmabuf_pixels(ts_server *s, uint64_t surface_id,
+                                  uint32_t *out_pixels, size_t out_cap,
+                                  int32_t *out_w, int32_t *out_h,
+                                  uint32_t *out_format, int32_t *out_vflip);
+int ts_surface_is_dmabuf_current(ts_server *s, uint64_t surface_id);
+int ts_dmabuf_gpu_import_count(ts_server *s);
+int ts_dmabuf_mmap_import_count(ts_server *s);
+int ts_dmabuf_created_count(ts_server *s);
+
 uint64_t ts_surface_lookup_by_resource(ts_server *s, void *wl_surface_resource);
 
 /* Keyboard / focus delivery */

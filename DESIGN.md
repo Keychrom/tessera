@@ -1,4 +1,6 @@
-# Waylandコンポジター 設計書（公開版 v0.9）
+# Waylandコンポジター 設計書（公開版 v0.10）
+
+> **進捗メモ（v0.10）**: M6 として `zwp_linux_dmabuf_v1`（v3 広告）を実装し、GPU dmabuf バッファを `eglCreateImageKHR`（`EGL_LINUX_DMA_BUF_EXT`）→ `glEGLImageTargetTexture2DOES` で GLES テクスチャへゼロコピー取り込みできるようにした。初期範囲は `DRM_FORMAT_ARGB8888` / `DRM_FORMAT_XRGB8888`・単一プレーン・`DRM_FORMAT_MOD_LINEAR` に絞り、EGLImage 化できない環境向けに `mmap` コピーのフォールバックも備える。`y_invert` フラグによる UV 反転、非広告 modifier の非致命 `failed`、不正フォーマットのプロトコルエラー拒否を `--m6-test` で検証した。詳細は §15 に記載。
 
 > **進捗メモ（v0.9）**: M5 の独自性本実装を完了した。窓ごとに一度オフスクリーン FBO へ描いてからフラグメントシェーダー（SDF 角丸・任意の9タップブラー・フェード／スケール）で合成する **2 パス描画**（`[effects]` で無効化可能）、ワールド↔画面の逆変換を通す **空間カメラと `Alt+V` の Overview（俯瞰）モード**、ブランチ分割比率を直接編集する **`Alt+L` の Layout_Edit モード**、`Alt+G` の **Grid タイル配置**を実装。4 モード（Normal／Move_Resize／Overview／Layout_Edit）の枠線色分けを統一した。詳細と検証結果は §14 に記載。
 >
@@ -146,7 +148,7 @@ spring_step :: proc(s: ^Spring, dt: f32) {
 | SHM の SIGBUS 対策 | クライアント側が共有メモリを縮小すると読み込み時に SIGBUS で本体が死ぬ。`wl_shm_buffer_begin_access` / `wl_shm_buffer_end_access` で囲み、アドレス取得の成否を必ず確認する |
 | 入力検証と DoS 防止 | `width` / `height` が 0 以下や巨大値（例: 16384px 超）、`offset` がバッファ外、`wl_region` の過剰な矩形数などの異常値はプロトコルエラーまたはクリップで拒否する。信用できるのは正規クライアントの正常操作だけではない前提で書く |
 | Odin の EGL / GL | `egl.BindAPI(egl.OPENGL_ES_API)` を明示してからコンテキストを作る。関数ロードは `vendor:OpenGL` の `load_gles_up_to`、行列は `core:math/linalg`（`glsl` サブパッケージ）を使う |
-| dmabuf の初期範囲 | `eglCreateImageKHR`（`EGL_LINUX_DMA_BUF_EXT`）→ `glEGLImageTargetTexture2DOES` で取り込む。初期は XRGB8888 / ARGB8888・単一プレーン・LINEAR 修飾子のみに絞り、未対応の修飾子はプロトコル仕様の failed を返す |
+| dmabuf の初期範囲（M6 で実装済み・§15） | `eglCreateImageKHR`（`EGL_LINUX_DMA_BUF_EXT`）→ `glEGLImageTargetTexture2DOES` で取り込む。XRGB8888 / ARGB8888・単一プレーン・LINEAR 修飾子のみに絞り、未対応の修飾子はプロトコル仕様の非致命 failed（`create`）または `invalid_wl_buffer`（`create_immed`）を返す |
 
 テクスチャは `TextureHandle` で抽象化し、SHM（RAM のピクセルをアップロードする 2D テクスチャ）と dmabuf（EGLImage 由来のテクスチャ）を同じシェーダーで扱う。
 dmabuf が動かない環境や未対応フォーマットでも、SHM 経路だけでコンポジター全体が機能する状態を維持する（公開後のトラブルシューティング用フォールバックになる）。
@@ -306,17 +308,17 @@ sudo pacman -S --needed foot weston swaybg fuzzel fcitx5 fcitx5-im waybar
 
 - **Odin・GLES3 は仮決め**: WM コア・配置・物理・positioner 計算を純粋な Odin ロジックに保っているため、途中で言語や描画 API を変えても WM の中核は移植できる。
 - **`libwayland-server` の担当範囲**: 内蔵で提供されるのは主に `wl_shm` とメッセージング基盤であり、データデバイスや xdg-shell は自前で書く想定。実装時に global を登録しながら仕様と突き合わせる。
-- **dmabuf の GPU・ドライバ差**: 実機（AMD/Intel）でどのフォーマット・modifier 組み合わせが EGLImage として作れるかは実機確認が必要。読めない組み合わせは初期は拒否し、SHM にフォールバックする設計とする。NVIDIA は初期対象外とし README に明記する。
+- **dmabuf の GPU・ドライバ差（M6 で対応済み・実機検証は残）**: `zwp_linux_dmabuf_v1`（v3・LINEAR のみ）は実装済みで、WSL（llvmpipe）上で EGLImage GPU 取り込みを確認した（§15）。実機 AMD/Intel GPU でのタイル化 modifier（`DRM_FORMAT_MOD_AMD_GFX9` 等や `I915_FORMAT_MOD_*`）やマルチプレーン／YUV の広告・取り込み、実 TTY/KMS 上でのクライアント（Mesa EGL 経由の dmabuf バッファ）動作確認は引き続き実機課題とする。NVIDIA は初期対象外とし README に明記する。
 - **マルチモニター・HiDPI の仕様**: モニターごとの output 管理、スケールの異なるモニター間の移動、`wl_surface` の fractional scale 対応は M4〜P3 の課題として残す。最初の M1〜M3 は単一出力で作る。
 - **XWayland の扱い**: 公開後に「Steam や古いアプリが動かない」という要望が最も出やすい。初期は対象外としつつ、内部の `wl_surface` / seat 実装が XWayland のサーバー管理（rootless 窓の xdg_toplevel 相当マッピング）を阻害しないよう依存を分けておく。対応は v1 以降のロードマップで検討する。
 - **画面共有（XDG Desktop Portal / PipeWire）**: OBS やブラウザの画面共有には `xdg-desktop-portal` 対応（screencopy 系プロトコル）が必要になる。日常使いの公開 WM では後々重要になるため、P3 以降の候補として記録する。
 
 ### 8.2 次の一手
 
-M0〜M3b（IME・サブサーフェス合成）は完了した。次の一手は **M4（TTY 実機バックエンド）** のスパイクである。
-1. libseat + DRM atomic + GBM + libinput で最小のセッション取得と出力確保を行い、`--backend tty` で既存の SHM／EGL レンダラを載せる。
-2. VT 切替（pause/resume）・異常終了時の DRM master 返却・TTY 復帰の安全網を先に作る。
-3. `wl_shm` 経路を保ったまま `zwp_linux_dmabuf_v1` の EGLImage 取り込みを検証し、AMD/Intel Mesa での modifier 互換性を確認する。
+M0〜M6（IME・サブサーフェス・TTY バックエンド実装・2パスシェーダー／カメラ・`zwp_linux_dmabuf_v1`）は完了した（実機 TTY/KMS のみ未検証）。次の一手の候補は次の通り。
+1. **実機 TTY/KMS の検証**: AMD／Intel Mesa 実機で `--backend tty` の modeset・ページフリップ・物理入力・VT 切替・終了時 CRTC 復帰を確認し、同環境で Mesa EGL クライアントが dmabuf バッファを送る経路を実測する（実装は M4・M6 済み、§13・§15）。
+2. **dmabuf の拡張（必要に応じて）**: 実機ドライバが広告する modifier フィードバック（v4 `zwp_linux_dmabuf_feedback_v1`）・タイル化 modifier の取り込み対応。現状は LINEAR のみ広告するためクライアントは非圧縮 LINEAR バッファにフォールバックする。
+3. **公開に向けた残課題**: `.desktop` セッションファイルとインストール手順の整備、サーバーサイドカーソル、XWayland（後回し可）、画面共有用の screencopy／portal 検討。
 
 ### 8.3 正典・参考文献
 
@@ -547,7 +549,7 @@ M3 を一度に実装すると検証対象が大きくなりすぎるため、�
   - `libseat` / `libdrm` / `gbm` / `libinput` / `libudev` をリンクした `build.sh` 全体（C シム＋ Odin 本体＋テストクライアント）が **警告レベルのみでビルド成功** する。
   - `--dry-run-tty` が動作し、WSL の仮想 DRM ノード（`/dev/dri/card0` だが接続コネクタ 0 個）と udev input デバイス数（0）を診断して正常終了（exit 0）する。
   - `--backend tty` を実 DRM コネクタのない WSL 環境で実行すると、クラッシュせず安全に終了する（exit 1）。具体的には WSL の libseat では `enable_seat` が発火しないため 10 秒の有効化待ちでタイムアウト（code=-11）して終了する（座席が active になる構成でコネクタが無い場合は `no connected DRM output found`、code=-3 で終了する）。
-- **未検証（環境の物理制約）**: この開発・検証に使った WSL2 環境には実 DRM コネクタ（KMS）・`/dev/input` の物理入力デバイス・passwordless sudo が存在しないため、**実 TTY 上での modeset／GBM 画面表示・物理キーボード／マウス入力・VT 切替（`disable_seat`/`enable_seat`）・実機でのシグナル終了時の CRTC 復帰は未実測**である。したがって M4 は「TTY バックエンドの実装とビルド・診断・異常環境での安全終了確認完了」であり、**AMD／Intel の実機 TTY での動作確認と dmabuf（`zwp_linux_dmabuf_v1`）の実装は引き続き M4 の残課題**とする。
+- **未検証（環境の物理制約）**: この開発・検証に使った WSL2 環境には実 DRM コネクタ（KMS）・`/dev/input` の物理入力デバイス・passwordless sudo が存在しないため、**実 TTY 上での modeset／GBM 画面表示・物理キーボード／マウス入力・VT 切替（`disable_seat`/`enable_seat`）・実機でのシグナル終了時の CRTC 復帰は未実測**である。したがって M4 は「TTY バックエンドの実装とビルド・診断・異常環境での安全終了確認完了」であり、**AMD／Intel の実機 TTY での動作確認**が引き続き残課題である（dmabuf＝`zwp_linux_dmabuf_v1` の実装自体は後続の M6 で完了し、§15 に記録する）。
 - **回帰確認（すべて PASS）**:
   - `--self-test --spawn-foot`（M2）: PASS（exit 0）
   - `--m3-test --config ...`（M3a・ライブリロード／layer-shell／クリップボード）: PASS（exit 0）
@@ -629,4 +631,60 @@ M3 を一度に実装すると検証対象が大きくなりすぎるため、�
 - **既知の制約**:
   - ブラーは背景（背後の窓・壁紙）をぼかす blur-behind ではなく、対象窓コンテンツへの 9 タップの簡易ブラーである。高コストなピラミッド多重パスブラーは実装していない。
   - 2 パス FBO では SHM テクスチャを一度 `tex_w × tex_h` のオフスクリーンに描いてから拡縮するため、縮小時（Overview）はタイトル文字がやや小さくなる（線形フィルタで補間）。
-  - M4 の実機 TTY/KMS 検証・dmabuf・XWayland は引き続き未解決の課題（§13.5 参照）。
+  - M4 の実機 TTY/KMS 検証・XWayland は引き続き未解決の課題（§13.5 参照）。dmabuf（`zwp_linux_dmabuf_v1`）は M6 で実装済み（§15 参照）。
+
+---
+
+## 15. M6 実装の設計記録（`zwp_linux_dmabuf_v1`・dmabuf 取り込み）
+
+### 15.1 プロトコル公開と作成フロー（`c_shim/dmabuf_shim.c`）
+
+- **広告バージョンは v3** に固定する（XML 自体は `protocols/linux-dmabuf-v1.xml`＝version 5 を `wayland-scanner` で生成し、`THIRD_PARTY_NOTICES` に著作権表示を追記済み）。理由は v4 の `get_default_feedback`／`get_surface_feedback`（`zwp_linux_dmabuf_feedback_v1` による tranche フィードバック）を未実装のまま広告しないため。v3 までなら `format` イベントと v3 の `modifier` イベント（hi/lo 32bit 分割）＋ `create_immed` で完結する。万が一クライアントが v4 のリクエストを呼んだ場合は `WL_DISPLAY_ERROR_INVALID_METHOD` で拒否する。
+- **広告するフォーマットと修飾子**: `DRM_FORMAT_ARGB8888`・`DRM_FORMAT_XRGB8888`（DRM fourcc であって `WL_SHM_FORMAT_*` ではない点に注意。`ARGB8888 = 0x34325241`、`XRGB8888 = 0x34325258`）と `DRM_FORMAT_MOD_LINEAR`（`0`）のみ。
+  - LINEAR のみ広告する理由: WSL／ソフトウェアレンダリング環境では `memfd` 等のリニアバッファが主であり、またタイル化・圧縮 modifier は GPU ごとの対応表と `dma_buf` 側のフラグが必要で、誤広告するとクライアントが読めないバッファを作るリスクが高いから。広告リストを絞れば Mesa／GTK／Qt はサポート済みフォーマット＋LINEAR でバッファを作るか、非対応と判断して `wl_shm` にフォールバックする。
+- **`zwp_linux_buffer_params_v1` の寿命と検証**:
+  - `params` はプレーン情報（最大 4 スロット）を保持し、`add` で渡された fd の所有権を受け取る。プロトコル規約により **`add` のエラー時も fd は受け手が close する**（`plane_idx` 範囲外・`plane_set` 重複・`already_used` の各エラーでも close してから `post_error` する）。`params` のデストラクタ（`params_dtor`）で残りの fd をすべて close し、リークを防ぐ。
+  - `create`／`create_immed` 共通の検証（`validate_dmabuf_params`）:
+    - 不正な引数（クライアントの明示的なバグ）は**致命的プロトコルエラー**: `INVALID_DIMENSIONS`（w/h が 0 以下・8192 超）、`INVALID_FORMAT`（未対応 fourcc、または `Y_INVERT` 以外のフラグ＝`INTERLACED`／`BOTTOM_FIRST`）、`INCOMPLETE`（プレーン 0 未設定やプレーン 1..3 の混在）、`OUT_OF_BOUNDS`（stride が `w*4` 未満・4 バイト未整列・offset 未整列・`offset + stride*h` が `fstat` サイズ超過）。`ALREADY_USED`（2 回目の create）もエラーにする。
+    - 未広告（非 LINEAR）の modifier はクライアントのバグとは限らない実行時共有失敗なので、**`create` では非致命の `failed` イベント**を送ってクライアントに別経路（SHM 等）を選ばせる。**`create_immed` には `failed` イベントがないため、仕様通り `INVALID_WL_BUFFER` のプロトコルエラー**とする。
+  - 成功時は`wl_resource_create(client, &wl_buffer_interface, ...)` で `wl_buffer` を作り、独自の `wl_buffer_interface`（`destroy` のみ）を `wl_resource_set_implementation` に設定し、`dup` した fd・寸法・内部フォーマット（0=ARGB, 1=XRGB）・stride・offset・`y_invert` を user_data に持たせる。`create` は `created` イベントで `wl_buffer` の新規 ID を返し、`create_immed` は指定 ID にそのまま作る。生成された `wl_buffer` の破棄時に fd を close する（`dmabuf_wlbuf_dtor(struct wl_resource *)`）。
+  - `wl_resource_instance_of(buf, &wl_buffer_interface, &dmabuf_buffer_impl)` で独自 dmabuf バッファかを判定する（`wl_resource_get_implementation` は libwayland に存在しない API であるため使わない）。
+
+### 15.2 `wl_surface.attach` とテクスチャ取り込み（GPU 優先・CPU フォールバック）
+
+- `server_shim.c` の `surface_handle_attach` は従来 `wl_shm_buffer_get` が NULL だと拒否していたが、`ts_dmabuf_is_buffer(buffer)` が真なら `ts_dmabuf_buffer_size` から幅・高さを取り、通常の SHM と同じ寸法検証・`pending_w/h`（`scale` 割り）計算・commit 時の `current_buffer` 反映に乗せる。commit 後の `on_surface_committed` フックもそのまま呼ばれる。
+- レンダラ側（`src/main.odin` の `redraw_callback` 内アップロードループ）は、`ts_surface_is_dmabuf_current` が真なら次の順で処理する:
+  1. **GPU ゼロコピー取り込み（`ts_dmabuf_import_to_texture`）**: 現在の EGL コンテキストから `EGL_EXT_image_dma_buf_import` の有無を `eglQueryString` で確認し、`eglGetProcAddress` で解決した `eglCreateImageKHR`／`eglDestroyImageKHR`／`glEGLImageTargetTexture2DOES`（Odin の `vendor:egl` に dmabuf 用の定数・関数型が揃っていないため C シム側で `<EGL/eglext.h>`・`<GLES2/gl2ext.h>` を使って実装する）を呼ぶ。属性には `EGL_WIDTH`/`EGL_HEIGHT`/`EGL_LINUX_DRM_FOURCC_EXT`/`EGL_DMA_BUF_PLANE0_FD_EXT`/`EGL_DMA_BUF_PLANE0_OFFSET_EXT`/`EGL_DMA_BUF_PLANE0_PITCH_EXT` と（`EGL_EXT_image_dma_buf_import_modifiers` がある場合）`MODIFIER_LO/HI` を渡す。生成した `GL_TEXTURE_2D` に `LINEAR`・`CLAMP_TO_EDGE` を設定して `glEGLImageTargetTexture2DOES` で結び、`eglDestroyImageKHR` で EGLImage ハンドルだけを解放する（テクスチャ側が参照を保持する）。成功したら `r.surface_tex[w.id]` を差し替えて古いテクスチャを `gl.DeleteTextures` する。
+  2. **CPU `mmap` フォールバック（`ts_surface_copy_dmabuf_pixels`）**: EGLImage が作れない／拡張が無い場合は、`offset` をページ単位で切り下げたオフセットから `mmap(..., PROT_READ, MAP_SHARED, ...)` でマッピングし、ページアラインの余り分（`delta`）を考慮して行コピーする（`buffer_scale` にも対応）。従来の SHM と同じ `render.upload_surface_texture` へ載せる。このフォールバックは LINEAR だからこそ可能である。
+- **UV と `y_invert`**: dmabuf の `Y_INVERT` フラグ（bit 0）が立っているバッファは内容が y 反転して格納されているため、`Window_Item.tex_vflip` に記録し、純粋関数 `scene.tex_uv_rect(vflip)`（`src/scene/texture_uv.odin`）で UV の v 範囲 `(0,1)`／`(1,0)` を切り替える（2パス FBO 内描画・1パス直描き・Overview・layer の全 `draw_rect_tex` 呼び出しに共通適用）。SHM バッファに戻ったときは `tex_vflip = false` に戻す。
+- **バッファ寿命の扱い**:
+  - 設計書 §3.1 の鉄則「テクスチャとして GPU から参照している間は `wl_buffer.release` を送らない」に従う。
+  - GPU 経路では `glEGLImageTargetTexture2DOES` 後もドライバによってはテクスチャが dmabuf 記憶域を直接参照するため、取り込み直後には release せず、**`sc->current_buffer` を次の commit が別バッファへ置き換わるまで（またはクライアントが破棄するまで、破棄リスナーが既に NULL 化する）保持する**。これにより、クライアントが `release` 直後に同じ dmabuf へ次フレームを描き込んで表示中テクスチャがティアリング／汚染されるのを防ぐ。SHM 経路も元々次の commit の `surface_release_current` まで保持しているので同じ規則に揃っている。
+  - クライアント側の `frame` コールバックは M4 から導入している「1 フレーム提示後に `done` を返す延期方式」がそのまま適用される。
+
+### 15.3 検証結果（M6）
+
+- **事前プローブ**: WSLg 環境の surfaceless EGL（`EGL_PLATFORM_WAYLAND_KHR` で親ディスプレイから `wl_display` ベースの EGLDisplay を作成し `eglMakeCurrent(d, EGL_NO_SURFACE, ...)`）で `EGL_EXT_image_dma_buf_import`・同 `_modifiers` が有効であり、`memfd_create` で作った linear ARGB dmabuf を `EGL_LINUX_DMA_BUF_EXT` で取り込んで FBO 経由 `glReadPixels` で正しい色が読めることを確認済み。なお `/dev/dri/renderD128` は非特権ユーザーで `open` できないため、テストクライアントは `memfd_create` 上に dmabuf として読めるメモリを作って渡す方式を採用している（実 GPU ドライバの `gbm_bo_create` バッファではないため、実機 DRM ノード上での modifier 検証とは別枠とする）。
+- **単体テスト（`odin test`）**: `src/wm`（15 件）・`src/config`（5 件）・`src/anim`（2 件）・`src/scene`（6 件、M6 の UV 反転テスト 2 件を追加）すべて PASS。
+- **M6 統合セルフテスト**: `./build/tessera --m6-test --socket ts-m6test`（終了コード 0、`[self-test] PASS`）。
+  - `tests/m6_dmabuf_client.c` を 5 モードで spawn する:
+    - `event`: 非同期 `create` で `created` イベント経由の `wl_buffer` を作成し commit → `M6_CREATED_EVENT ok=1`・`M6_COMMITTED_OK`。
+    - `immed`: `create_immed` で即時作成し commit → `M6_CREATED_IMMED`・`M6_COMMITTED_OK`。
+    - `yinv`: `XRGB8888`＋`Y_INVERT` フラグ＋上下逆順のピクセルデータで作成・commit → テクスチャが `tex_vflip = true` になり、描画面では他の窓と同じ正立方向になること。
+    - `failmod`: 非広告 modifier（lo=1）を指定して `create` → 非致命の `failed` イベントのみ受けて接続が死なないこと（`M6_FAILED_EVENT_OK non_fatal=1`）。
+    - `badfmt`: 不正 fourcc `0x12345678` で `create` → `error 4`（`INVALID_FORMAT`、クライアント側 `err=71 = WL_DISPLAY_ERROR`）で拒否されること（`M6_BADFMT_REJECTED`）。
+  - サーバー側で 3 つの dmabuf 窓（`event`・`immed`・`yinv`）が `tex_uploaded` になり、**`gpu_imports = 3`（GPU EGLImage 取り込み回数）、`mmap_imports = 0`** でゼロコピー経路だけで表示できたことをログで確認（`--m6-test` も `gpu_n >= 3` を PASS 条件に含めている）。
+  - 保存した PPM（`/tmp/m6_1_dmabuf_effects.ppm`・`/tmp/m6_2_dmabuf_no_effects.ppm`・`/tmp/m6_3_dmabuf_overview.ppm`）を PNG に変換して目視確認し、3 窓すべてで「左半分赤・右半分青・上端の白バー・左上の緑四角」が正しい向きで描かれていること（`yinv` 窓も上下反転せず表示されていること）、Grid 配置・2パス FBO の角丸（`fx_draws=3`）、`fx_enabled=false` での 1 パス直描き（`fx=0, direct=3`）、Overview のズームアウトと非選択窓の減光がすべて機能していることを確認した。
+- **回帰テスト（すべて PASS・終了コード 0）**:
+  - `--self-test --spawn-foot`（M2）: PASS
+  - `--m3-test --config /tmp/tessera-m3-test.toml`（M3a）: PASS
+  - `--m3b-test`（M3b 擬似 IM）・`--m3b-test --fcitx`（実 fcitx5+mozc）: 両方 PASS
+  - `--m5-test`（M5 2パス FBO・Overview・Grid・Layout_Edit）: PASS
+
+### 15.4 M6 の制約・残課題
+
+- **広告する修飾子は `LINEAR` のみ**: タイル化・圧縮 modifier（AMD／Intel の最適化レイアウト）を広告しないため、対応する Mesa クライアントが LINEAR バッファで描画する（パフォーマンス上の最適化が入っていない可能性がある）。実機 AMD/Intel での最適 modifier 対応と `wp_linux_dmabuf_feedback_v1`（v4）は今後の課題。
+- **対応フォーマットは単一プレーンの `ARGB8888`・`XRGB8888` のみ**: YUV（NV12 等のビデオ用マルチプレーン）や RGB565・10bit は未対応。`INTERLACED`／`BOTTOM_FIRST` フラグは拒否する。
+- **`wl_drm` は未実装**: `zwp_linux_dmabuf_v1` のみの公開。`wl_drm` しか使わない古いクライアントは dmabuf を使えない。
+- **実機 TTY／実 DRM GPU 上のクライアント検証は未実施**: WSLg（llvmpipe）上の検証であり、KMS スキャンアウト用 dmabuf・実 GPU の GBM バッファ取り込みは実機 TTY 環境で確認する必要がある（§13.5 の TTY 残課題とセット）。
+- **CPU `mmap` フォールバック経路の自動テストは未実行**: WSLg では常に GPU（EGLImage）経路が成功したため、`mmap` 経路はコード上の実装確認にとどまる。将来 `--disable-dmabuf-import` のようなデバッグフラグを用意すると強制検証しやすい。

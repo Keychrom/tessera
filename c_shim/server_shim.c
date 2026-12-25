@@ -194,12 +194,19 @@ static void surface_handle_attach(struct wl_client *client, struct wl_resource *
     sc->has_buffer = buffer != NULL;
     if (buffer) {
         struct wl_shm_buffer *shmb = wl_shm_buffer_get(buffer);
-        if (!shmb) {
-            wl_resource_post_error(r, WL_SURFACE_ERROR_INVALID_SIZE, "non-SHM buffers are not supported yet");
+        int32_t w = 0, h = 0;
+        if (shmb) {
+            w = wl_shm_buffer_get_width(shmb);
+            h = wl_shm_buffer_get_height(shmb);
+        } else if (ts_dmabuf_is_buffer(buffer)) {
+            if (!ts_dmabuf_buffer_size(buffer, &w, &h)) {
+                wl_resource_post_error(r, WL_SURFACE_ERROR_INVALID_SIZE, "invalid dmabuf buffer");
+                return;
+            }
+        } else {
+            wl_resource_post_error(r, WL_SURFACE_ERROR_INVALID_SIZE, "unsupported non-SHM buffer");
             return;
         }
-        int32_t w = wl_shm_buffer_get_width(shmb);
-        int32_t h = wl_shm_buffer_get_height(shmb);
         if (w <= 0 || h <= 0 || w > TESSERA_MAX_SURFACE_DIM || h > TESSERA_MAX_SURFACE_DIM) {
             wl_resource_post_error(r, WL_SURFACE_ERROR_INVALID_SIZE, "invalid buffer size %dx%d", w, h);
             return;
@@ -1027,7 +1034,7 @@ ts_server *ts_server_create(const char *socket_name, char *out_socket, size_t ou
     }
     g_active_server = s;
 
-    if (ts_xdg_init(s) != 0 || ts_data_device_init(s) != 0 || ts_layer_shell_init(s) != 0 || ts_ime_init(s) != 0 || ts_xdg_output_init(s) != 0) {
+    if (ts_xdg_init(s) != 0 || ts_data_device_init(s) != 0 || ts_layer_shell_init(s) != 0 || ts_ime_init(s) != 0 || ts_xdg_output_init(s) != 0 || ts_dmabuf_init(s) != 0) {
         wl_display_destroy(display);
         free(s);
         return NULL;

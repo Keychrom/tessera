@@ -46,6 +46,8 @@ Window_Item :: struct {
     tex_uploaded: bool,
     needs_upload: bool,
     is_xrgb:      bool,
+    tex_vflip:    bool,
+    is_dmabuf:    bool,
 
     // Spring-driven visual geometry (logical geometry commits instantly)
     spring_x:     anim.Spring,
@@ -117,6 +119,7 @@ App :: struct {
     overview_saved_focus: u64,
     overview_hover_pending: bool,
     m5_test:        bool,
+    m6_test:        bool,
     m5_popup_focus_paused: bool,
     fx_draws_last_frame: int,
     direct_draws_last_frame: int,
@@ -1258,11 +1261,14 @@ surface_visible_on_screen :: proc(w: ^Window_Item) -> bool {
     return wm.window_mapped(w.record)
 }
 
+v1_of :: proc(vflip: bool) -> f32 { u1, v1, u2, v2 := scene.tex_uv_rect(vflip); _ = u1; _ = u2; return v1 }
+v2_of :: proc(vflip: bool) -> f32 { u1, v1, u2, v2 := scene.tex_uv_rect(vflip); _ = u1; _ = v1; return v2 }
+
 draw_surface_texture :: proc(w: ^Window_Item) {
     if w == nil || !w.tex_uploaded || w.tex_id == 0 do return
     rc := visual_screen_rect(w)
     if rc.w < 1 || rc.h < 1 do return
-    render.draw_rect_tex(app.renderer, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, 0.0, 1.0, 1.0, w.tex_id)
+    render.draw_rect_tex(app.renderer, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, v1_of(w.tex_vflip), 1.0, v2_of(w.tex_vflip), w.tex_id)
 }
 
 // Draw subsurface descendants of a root surface in bottom-to-top z-order.
@@ -1335,7 +1341,7 @@ draw_subsurfaces_mapped :: proc(root: ^Window_Item, dx, dy, dw, dh: f32, out_w, 
             ly := dy + oy * sy_scale
             if lx + sw <= dx || lx >= dx + dw || ly + sh <= dy || ly >= dy + dh do continue
             // Skip overlapping full-size content subsurfaces only when they match root size? Keep them: z-order handled by collection order.
-            render.draw_rect_tex(app.renderer, out_w, out_h, lx, ly, sw, sh, 1.0, false, 0, 0, 0, 1, !sub.is_xrgb, 0.0, 0.0, 1.0, 1.0, sub.tex_id)
+            render.draw_rect_tex(app.renderer, out_w, out_h, lx, ly, sw, sh, 1.0, false, 0, 0, 0, 1, !sub.is_xrgb, 0.0, v1_of(sub.tex_vflip), 1.0, v2_of(sub.tex_vflip), sub.tex_id)
         }
     }
 }
@@ -1487,11 +1493,39 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
         if w.record.has_buffer && app.pixel_buf != nil {
             out_w, out_h: i32
             fmt_val: u32
-            if shim.ts_surface_copy_shm_pixels(app.server, w.id, &app.pixel_buf[0], c.size_t(len(app.pixel_buf)), &out_w, &out_h, &fmt_val) == 0 {
+            if shim.ts_surface_is_dmabuf_current(app.server, w.id) != 0 {
+                // M6: dmabuf buffer -> GPU EGLImage import with CPU mmap fallback.
+                vflip: i32 = 0
+                tid := shim.ts_dmabuf_import_to_texture(app.server, w.id, &out_w, &out_h, &fmt_val, &vflip)
+                if tid != 0 {
+                    if old_tid, ok := r.surface_tex[w.id]; ok && old_tid != tid {
+                        t := old_tid
+                        gl.DeleteTextures(1, &t)
+                    }
+                    r.surface_tex[w.id] = tid
+                    w.tex_id = tid
+                    w.tex_w = out_w
+                    w.tex_h = out_h
+                    w.is_xrgb = (fmt_val == 1)
+                    w.tex_vflip = (vflip != 0)
+                    w.is_dmabuf = true
+                    w.tex_uploaded = true
+                } else if shim.ts_surface_copy_dmabuf_pixels(app.server, w.id, &app.pixel_buf[0], c.size_t(len(app.pixel_buf)), &out_w, &out_h, &fmt_val, &vflip) == 0 {
+                    w.tex_id = render.upload_surface_texture(r, w.id, &app.pixel_buf[0], out_w, out_h)
+                    w.tex_w = out_w
+                    w.tex_h = out_h
+                    w.is_xrgb = (fmt_val == 1)
+                    w.tex_vflip = (vflip != 0)
+                    w.is_dmabuf = true
+                    w.tex_uploaded = true
+                }
+            } else if shim.ts_surface_copy_shm_pixels(app.server, w.id, &app.pixel_buf[0], c.size_t(len(app.pixel_buf)), &out_w, &out_h, &fmt_val) == 0 {
                 w.tex_id = render.upload_surface_texture(r, w.id, &app.pixel_buf[0], out_w, out_h)
                 w.tex_w = out_w
                 w.tex_h = out_h
                 w.is_xrgb = (fmt_val == 1)
+                w.tex_vflip = false
+                w.is_dmabuf = false
                 w.tex_uploaded = true
             }
         }
@@ -1506,7 +1540,7 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
         if !w.is_layer || w.record.state != .Layer || w.layer_kind >= wm.LAYER_TOP || !w.tex_uploaded || w.tex_id == 0 do continue
         rc := window_screen_rect(w)
         if rc.w < 1 || rc.h < 1 do continue
-        render.draw_rect_tex(r, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, 0.0, 1.0, 1.0, w.tex_id)
+        render.draw_rect_tex(r, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, v1_of(w.tex_vflip), 1.0, v2_of(w.tex_vflip), w.tex_id)
     }
 
     // 1) Tiled toplevels: non-focused first, focused last (Monocle safe)
@@ -1563,7 +1597,7 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
             drawn_2pass := false
             if app.cfg.fx_enabled && w.tex_w > 0 && w.tex_h > 0 {
                 if render.begin_surface_offscreen(r, w.id, w.tex_w, w.tex_h) {
-                    render.draw_rect_tex(r, w.tex_w, w.tex_h, 0, 0, f32(w.tex_w), f32(w.tex_h), 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, 0.0, 1.0, 1.0, w.tex_id)
+                    render.draw_rect_tex(r, w.tex_w, w.tex_h, 0, 0, f32(w.tex_w), f32(w.tex_h), 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, v1_of(w.tex_vflip), 1.0, v2_of(w.tex_vflip), w.tex_id)
                     draw_subsurfaces_mapped(w, 0, 0, f32(w.tex_w), f32(w.tex_h), w.tex_w, w.tex_h)
                     render.end_surface_offscreen(r, app.out_w, app.out_h)
                     render.blit_surface_fbo(r, app.out_w, app.out_h, w.id, body_x, body_y, body_w, body_h,
@@ -1575,7 +1609,7 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
                 }
             }
             if !drawn_2pass {
-                render.draw_rect_tex(r, app.out_w, app.out_h, body_x, body_y, body_w, body_h, alpha, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, 0.0, 1.0, 1.0, w.tex_id)
+                render.draw_rect_tex(r, app.out_w, app.out_h, body_x, body_y, body_w, body_h, alpha, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, v1_of(w.tex_vflip), 1.0, v2_of(w.tex_vflip), w.tex_id)
                 draw_subsurfaces_mapped(w, body_x, body_y, body_w, body_h, app.out_w, app.out_h)
                 app.direct_draws_last_frame += 1
             }
@@ -1588,7 +1622,7 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
         if !w.is_layer || w.record.state != .Layer || w.layer_kind < wm.LAYER_TOP || !w.tex_uploaded || w.tex_id == 0 do continue
         rc := window_screen_rect(w)
         if rc.w < 1 || rc.h < 1 do continue
-        render.draw_rect_tex(r, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, 0.0, 1.0, 1.0, w.tex_id)
+        render.draw_rect_tex(r, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, v1_of(w.tex_vflip), 1.0, v2_of(w.tex_vflip), w.tex_id)
     }
 
     // 2) Popups drawn last on top of tiling windows (with a thin dark border)
@@ -1598,7 +1632,7 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
         rc := visual_screen_rect(w)
         if rc.w < 2 || rc.h < 2 do continue
         render.draw_rect(r, app.out_w, app.out_h, rc.x - 1, rc.y - 1, rc.w + 2, rc.h + 2, 1.0, true, 0.12, 0.12, 0.14, 1.0, false, 0, 0, 1, 1)
-        render.draw_rect_tex(r, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, 0.0, 1.0, 1.0, w.tex_id)
+        render.draw_rect_tex(r, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, v1_of(w.tex_vflip), 1.0, v2_of(w.tex_vflip), w.tex_id)
         draw_subsurfaces_for(w.id)
     }
 
@@ -1633,7 +1667,7 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
             if py < 0 do py = 0
             fx, fy := f32(int(px)), f32(int(py))
             render.draw_rect(r, app.out_w, app.out_h, fx - 2, fy - 2, f32(rcw) + 4, f32(rch) + 4, 1.0, true, 0.18, 0.18, 0.22, 1.0, false, 0, 0, 1, 1)
-            render.draw_rect_tex(r, app.out_w, app.out_h, fx, fy, f32(rcw), f32(rch), 1.0, false, 0, 0, 0, 1, !pw.is_xrgb, 0.0, 0.0, 1.0, 1.0, pw.tex_id)
+            render.draw_rect_tex(r, app.out_w, app.out_h, fx, fy, f32(rcw), f32(rch), 1.0, false, 0, 0, 0, 1, !pw.is_xrgb, 0.0, v1_of(pw.tex_vflip), 1.0, v2_of(pw.tex_vflip), pw.tex_id)
             if app.m3b_popup_seen_log == 0 {
                 app.m3b_popup_seen_log = 1
                 fmt.printf("[tessera] IME candidate popup drawn: id=%d size=%dx%d at (%.0f,%.0f)\n", ime_pid, rcw, rch, fx, fy)
@@ -1916,6 +1950,185 @@ m5_self_test_cb :: proc "c" (data: rawptr) -> c.int {
     return 0
 }
 
+
+m6_ticks := 0
+m6_created_base := 0
+m6_stage := 0
+m6_stage_tick := 0
+
+m6_fail :: proc(msg: string) {
+    fmt.eprintf("[m6-test] FAIL: %s\n", msg)
+    app.self_test_failed = true
+    shim.ts_server_stop(app.server)
+}
+
+m6_spawn_logged :: proc(mode, tag, extra: string) {
+    bin := find_test_binary("m6_dmabuf_client")
+    if bin == "" {
+        m6_fail("m6_dmabuf_client binary not found")
+        return
+    }
+    log_path := fmt.tprintf("/tmp/tessera-m6-%s.log", tag)
+    os.remove(log_path)
+    cmd_str := fmt.tprintf(`"%s" "%s" "%s" > "%s" 2>&1`, bin, mode, extra, log_path)
+    if extra == "" {
+        cmd_str = fmt.tprintf(`"%s" "%s" > "%s" 2>&1`, bin, mode, log_path)
+    }
+    cmd_c := strings.clone_to_cstring(cmd_str, context.temp_allocator)
+    pid := shim.ts_spawn_command(cstring(&app.socket_name[0]), cmd_c)
+    fmt.printf("[m6-test] spawned m6_dmabuf_client %s pid=%d\n", mode, pid)
+}
+
+m6_read_log :: proc(tag: string) -> string {
+    p := fmt.tprintf("/tmp/tessera-m6-%s.log", tag)
+    data, err := os.read_entire_file(p, context.temp_allocator)
+    if err != nil do return ""
+    return string(data)
+}
+
+m6_count_dmabuf_windows :: proc() -> (ready_cnt: int, yinv_cnt: int) {
+    for i in 0..<app.win_count {
+        w := &app.windows[i]
+        if !w.is_dmabuf do continue
+        if w.tex_uploaded && w.record.has_buffer do ready_cnt += 1
+        if w.tex_vflip do yinv_cnt += 1
+    }
+    return
+}
+
+m6_save :: proc(name: string) {
+    m5_save(name)
+}
+
+m6_self_test_cb :: proc "c" (data: rawptr) -> c.int {
+    context = runtime.default_context()
+    _ = data
+    m6_ticks += 1
+    t := m6_ticks
+    ready, yinv_cnt := m6_count_dmabuf_windows()
+    gpu_n := int(shim.ts_dmabuf_gpu_import_count(app.server))
+    mmap_n := int(shim.ts_dmabuf_mmap_import_count(app.server))
+    created_n := int(shim.ts_dmabuf_created_count(app.server))
+    fmt.printf("[m6-test] tick %d stage=%d ready_dmabuf=%d (yinv=%d) gpu_imports=%d mmap_imports=%d created=%d fx=%d direct=%d\n",
+        t, m6_stage, ready, yinv_cnt, gpu_n, mmap_n, created_n, app.fx_draws_last_frame, app.direct_draws_last_frame)
+
+    if t == 1 {
+        app.cfg.anim_enabled = true
+        app.cfg.fx_enabled = true
+        app.cfg.corner_radius = 12
+        m6_created_base = created_n
+        m6_spawn_logged("event", "event", "")
+        m6_spawn_logged("immed", "immed", "")
+        m6_spawn_logged("event", "yinv", "yinv")
+        m6_spawn_logged("failmod", "failmod", "")
+        m6_spawn_logged("badfmt", "badfmt", "")
+        m6_stage = 1
+        m6_stage_tick = t
+        request_redraw()
+        return 0
+    }
+
+    if t > 30 {
+        m6_fail("timeout in m6 test state machine")
+        return 1
+    }
+
+    if ready < 3 || yinv_cnt < 1 || created_n < m6_created_base + 3 {
+        if t >= 20 {
+            m6_fail("timeout waiting for 3 dmabuf windows (event/immed/yinv)")
+            return 1
+        }
+        request_redraw()
+        return 0
+    }
+
+    ev_log := m6_read_log("event")
+    im_log := m6_read_log("immed")
+    fm_log := m6_read_log("failmod")
+    bf_log := m6_read_log("badfmt")
+    ev_ok := strings.contains(ev_log, "M6_FORMATS") && strings.contains(ev_log, "formats_ok=1") &&
+             strings.contains(ev_log, "linear_mod_ok=1") && strings.contains(ev_log, "M6_CREATED_EVENT ok=1") &&
+             strings.contains(ev_log, "M6_COMMITTED_OK")
+    im_ok := strings.contains(im_log, "M6_CREATED_IMMED ptr=") && strings.contains(im_log, "M6_COMMITTED_OK")
+    fm_ok := strings.contains(fm_log, "M6_FAILED_EVENT_OK")
+    bf_ok := strings.contains(bf_log, "M6_BADFMT_REJECTED")
+    if !ev_ok || !im_ok || !fm_ok || !bf_ok {
+        if t >= 20 {
+            fmt.printf("[m6-test] client logs ok: ev=%v im=%v failmod=%v badfmt=%v\n", ev_ok, im_ok, fm_ok, bf_ok)
+            m6_fail("client protocol log markers missing")
+            return 1
+        }
+        request_redraw()
+        return 0
+    }
+
+    switch m6_stage {
+    case 2: // grid + effects settle time elapsed
+        if t - m6_stage_tick < 2 {
+            request_redraw()
+            return 0
+        }
+        if app.fx_draws_last_frame < 3 {
+            fmt.printf("[m6-test] waiting for fx draws (last=%d)\n", app.fx_draws_last_frame)
+            request_redraw()
+            return 0
+        }
+        m6_save("m6_1_dmabuf_effects.ppm")
+        app.cfg.fx_enabled = false
+        m6_stage = 3
+        m6_stage_tick = t
+        request_redraw()
+        return 0
+    case 3:
+        if t - m6_stage_tick < 2 {
+            request_redraw()
+            return 0
+        }
+        if app.direct_draws_last_frame < 3 || app.fx_draws_last_frame != 0 {
+            m6_fail("dmabuf windows not drawn via 1-pass direct path when fx disabled")
+            return 1
+        }
+        m6_save("m6_2_dmabuf_no_effects.ppm")
+        app.cfg.fx_enabled = true
+        enter_overview()
+        m6_stage = 4
+        m6_stage_tick = t
+        request_redraw()
+        return 0
+    case 4:
+        if t - m6_stage_tick < 2 {
+            request_redraw()
+            return 0
+        }
+        if app.cam_target_z >= 0.99 || app.mode != .Overview {
+            m6_fail("Overview camera did not zoom out for dmabuf windows")
+            return 1
+        }
+        for i in 0..<6 { _ = step_springs(0.25) }
+        m6_save("m6_3_dmabuf_overview.ppm")
+        exit_overview(false)
+        fmt.printf("[m6-test] SUMMARY gpu_imports=%d mmap_imports=%d wl_buffers_created=%d\n", gpu_n, mmap_n, created_n - m6_created_base)
+        if gpu_n < 3 {
+            m6_fail("expected >=3 GPU EGLImage imports (zero-copy dmabuf path)")
+            return 1
+        }
+        fmt.println("[self-test] PASS")
+        shim.ts_server_stop(app.server)
+        return 1
+    }
+
+    // m6_stage == 1: arrange in Grid so windows don't overlap, then verify 2-pass FBO path
+    app.layout_kind = .Grid
+    app.master_ratio = 0.58
+    apply_layout()
+    for i in 0..<6 { _ = step_springs(0.25) }
+    m6_stage = 2
+    m6_stage_tick = t
+    request_redraw()
+    return 0
+}
+
+
 dump_frame_timer_cb :: proc "c" (data: rawptr) -> c.int {
     context = runtime.default_context()
     if dump_frame_saved do return 1
@@ -2005,6 +2218,8 @@ main :: proc() {
             cfg_arg = args[i+1]
         } else if args[i] == "--m3-test" {
             app.m3_test = true
+        } else if args[i] == "--m6-test" {
+            app.m6_test = true
         } else if args[i] == "--m5-test" {
             app.m5_test = true
         } else if args[i] == "--m3b-test" {
@@ -2228,6 +2443,13 @@ main :: proc() {
     if app.m3b_test {
         app.self_test_failed = false
         shim.ts_server_add_timer(app.server, 1500, m3b_self_test_cb, nil)
+    }
+    if app.m6_test {
+        app.self_test_failed = false
+        app.cam.zoom = 1
+        app.cam.cx = f32(app.out_w) * 0.5
+        app.cam.cy = f32(app.out_h) * 0.5
+        shim.ts_server_add_timer(app.server, 1000, m6_self_test_cb, nil)
     }
     if app.m5_test {
         app.self_test_failed = false

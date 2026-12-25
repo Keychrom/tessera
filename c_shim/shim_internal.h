@@ -120,6 +120,11 @@ struct ts_server {
     void *layer_user;
     void *data_user;
 
+    struct wl_global *g_linux_dmabuf;
+    int dmabuf_created_total;
+    int dmabuf_gpu_import_total;
+    int dmabuf_mmap_import_total;
+
     uint64_t next_surface_id;
     uint64_t kb_focus_id;
     uint64_t ptr_focus_id;
@@ -138,6 +143,10 @@ ts_surface_ctx *ts_server_find_surface_by_wl(ts_server *s, struct wl_resource *w
 void ts_flush_frame_callbacks(ts_surface_ctx *sc);
 
 int ts_xdg_init(ts_server *s);
+/* dmabuf_shim.c */
+int ts_dmabuf_init(ts_server *s);
+int ts_dmabuf_is_buffer(struct wl_resource *buf);
+int ts_dmabuf_buffer_size(struct wl_resource *buf, int32_t *out_w, int32_t *out_h);
 int ts_xdg_on_surface_commit(ts_surface_ctx *sc);
 void ts_xdg_on_surface_destroyed(ts_surface_ctx *sc);
 
