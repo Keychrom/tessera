@@ -7,8 +7,8 @@
 - 言語・描画: **Odin** ＋ **OpenGL ES 3（GLSL ES 3.00）**（C シム最小限併用）
 - 設計の正本: [`DESIGN.md`](./DESIGN.md)
 
-> **Status: M6（`zwp_linux_dmabuf_v1` dmabuf 取り込み）＋ M5（2パス FBO シェーダー・空間カメラ Overview・Layout_Edit・Grid）＋ M4（TTY バックエンド実装・ビルド／診断確認済み、実機未検証）＋ Waybar・Quickshell 対応 — まだ開発初期**
-> 既存の Wayland セッション内に `tessera` の窓を開き、その中で複数の `foot` がマスター／スタック・BSP・モノクルのツリー配置で並び、スプリングによる位置・サイズ補間・モード操作・ポップアップ表示に加えて、TOML 設定ファイルのライブリロード、layer-shell（外部パネル・壁紙）、クリップボードとプライマリセレクションによるコピペ、サブサーフェス合成、`text-input-v3` ＋ `input-method-v2` による fcitx5 日本語入力に加え、M5 の 2 パス FBO シェーダー効果（角丸・ブラー・フェード）、`Alt+V` の空間カメラ Overview（俯瞰）、`Alt+L` の Layout_Edit モード、`Alt+G` の Grid 配置、そして M6 の `zwp_linux_dmabuf_v1`（v3、LINEAR 修飾子・ARGB8888/XRGB8888）による dmabuf バッファの EGLImage GPU 取り込みが動く段階です。**日常の実用環境で使える状態ではありません**。`--backend tty` による TTY 直接起動（libseat + DRM atomic + GBM + libinput）を実装しましたが、開発環境が WSL（実 DRM コネクタ・物理入力なし）のため **実機 TTY 上の動作は未検証**です。dmabuf のタイル化 modifier／マルチプレーン YUV・`wl_drm`・XWayland は未対応です。
+> **Status: M7（サーバーサイドカーソル・`xdg_activation_v1`・TTY セッション／インストール整備）＋ M6（`zwp_linux_dmabuf_v1` dmabuf 取り込み）＋ M5（2パス FBO シェーダー・空間カメラ Overview・Layout_Edit・Grid）＋ M4（TTY バックエンド実装・ビルド／診断確認済み、実機未検証）＋ Waybar・Quickshell 対応 — まだ開発初期**
+> 既存の Wayland セッション内に `tessera` の窓を開き、その中で複数の `foot` がマスター／スタック・BSP・モノクルのツリー配置で並び、スプリングによる位置・サイズ補間・モード操作・ポップアップ表示に加えて、TOML 設定ファイルのライブリロード、layer-shell（外部パネル・壁紙）、クリップボードとプライマリセレクションによるコピペ、サブサーフェス合成、`text-input-v3` ＋ `input-method-v2` による fcitx5 日本語入力に加え、M5 の 2 パス FBO シェーダー効果（角丸・ブラー・フェード）、`Alt+V` の空間カメラ Overview（俯瞰）、`Alt+L` の Layout_Edit モード、`Alt+G` の Grid 配置、M6 の `zwp_linux_dmabuf_v1`（v3、LINEAR 修飾子・ARGB8888/XRGB8888）による dmabuf バッファの EGLImage GPU 取り込みに加え、M7 のサーバーサイドカーソル描画（クライアントカーソル面＋内蔵フォールバック矢印）と `xdg_activation_v1` によるフォーカス昇格が動く段階です。**日常の実用環境で使える状態ではありません**。`--backend tty` による TTY 直接起動（libseat + DRM atomic + GBM + libinput）を実装しましたが、開発環境が WSL（実 DRM コネクタ・物理入力なし）のため **実機 TTY 上の動作は未検証**です。dmabuf のタイル化 modifier／マルチプレーン YUV・`wl_drm`・XWayland は未対応です。
 
 ---
 
@@ -20,7 +20,7 @@ It does **not** use `wlroots` or `Smithay`: protocol semantics, SHM surface mana
 ### Milestone M2 (Tiling & Springs, on top of M1)
 
 - Runs inside an existing Wayland session (`XDG_RUNTIME_DIR` / `WAYLAND_DISPLAY`) as a regular `xdg_toplevel` window backed by `wl_egl_window` + EGL/GLES3.
-- Exposes its own Wayland socket with `wl_compositor` (v4), `wl_output` (v3), `wl_seat` (v7, keyboard + pointer), `wl_shm` (internal `libwayland-server`), `xdg_wm_base` (v5, with ping/pong liveness check), `zxdg_decoration_manager_v1` (client-side decoration), `wl_subcompositor` (v1, sync/desync subsurfaces), `zwlr_layer_shell_v1` (v5), `wl_data_device_manager` (v3), `zwp_primary_selection_device_manager_v1` (v1), and `zwp_linux_dmabuf_v1` (v3, ARGB8888/XRGB8888 with `DRM_FORMAT_MOD_LINEAR`).
+- Exposes its own Wayland socket with `wl_compositor` (v4), `wl_output` (v3), `wl_seat` (v7, keyboard + pointer), `wl_shm` (internal `libwayland-server`), `xdg_wm_base` (v5, with ping/pong liveness check), `zxdg_decoration_manager_v1` (client-side decoration), `wl_subcompositor` (v1, sync/desync subsurfaces), `zwlr_layer_shell_v1` (v5), `wl_data_device_manager` (v3), `zwp_primary_selection_device_manager_v1` (v1), and `zwp_linux_dmabuf_v1` (v3, ARGB8888/XRGB8888 with `DRM_FORMAT_MOD_LINEAR`), and `xdg_activation_v1` (v1).
 - **Container tree (`src/wm/tree.odin`)**: pure Odin binary tree with `Split_Dir` (`Horizontal` / `Vertical`) and `ratio` per branch, removal collapsing, directional focus (`focus_in_direction`), tree move/swap (`tree_move_focused` / `tree_swap_leaves`) and subtree ratio resizing (`tree_resize_focused`).
 - **Layouts**: `Master_Stack` (default, `master_ratio` adjustable), `Monocle` (`Alt+M`), pure-tree **BSP** (`Alt+B`), and **Grid** (`Alt+G`, near-square row-major cells).
 - **M5 additions**: 2-pass offscreen FBO compositing with rounded-corner SDF mask, optional 9-tap blur and open-fade (`[effects]` section, `enabled = false` falls back to direct 1-pass blitting); spatial `Camera` (`src/scene/camera.odin`) with inverse-transform pointer mapping and spring-animated `Overview` (`Alt+V`); branch-ratio `Layout_Edit` mode (`Alt+L`); four mode colors (Normal cyan, Move_Resize amber, Overview violet, Layout_Edit green).
@@ -78,11 +78,19 @@ The self-test starts 3 `foot` instances and verifies container-tree leaves and M
 - **Fallbacks and flags**: if EGLImage import is unavailable, a CPU `mmap` copy fallback uploads via `glTexImage2D` (LINEAR only). `Y_INVERT` flags are handled via texture UV flipping (`scene.tex_uv_rect`), applied to both 2-pass FBO and 1-pass direct paths.
 - **Spec-compliant validation**: unsupported modifiers on `create` emit the non-fatal `failed` event (and `INVALID_WL_BUFFER` on `create_immed`); bad fourcc, interlaced flags, bad dimensions/stride/plane count raise fatal protocol errors; plane fds passed to `add` are always closed (including on errors).
 
-### Known limitations (updated at M6)
+### Milestone M7 (Server-side cursor, `xdg_activation_v1`, session install)
+
+- **Server-side software cursor (`c_shim/cursor_shim.c`)**: `wl_pointer.set_cursor` now enforces surface-role rules (only brand-new `wl_surface` or existing cursor surfaces, `TS_ROLE_CURSOR = 6`; assigning another role posts a fatal `wl_surface` protocol error) and tracks hotspot `(hx, hy)`. Cursor surfaces are committed through their own path, uploaded as premultiplied ARGB textures, and drawn last on screen at `(ptr_x - hx, ptr_y - hy)`. Passing `NULL` (or hovering background / another client without a cursor set) falls back to a built-in 24×24 arrow cursor (`src/scene/cursor_arrow.odin`).
+- **`xdg_activation_v1` v1 (`c_shim/activation_shim.c`)**: vendored `protocols/xdg-activation-v1.xml` (staging interface name `xdg_activation_v1` without `z_`). `get_activation_token` issues 128-bit `/dev/urandom`-backed hex tokens delivered via `done`; `commit` twice or `set_*` after `commit` raises `ALREADY_USED`. `activate` consumes a token once, ignores unknown/consumed tokens non-fatally, and focuses mapped toplevels via the normal compositor focus path (keyboard focus included). Token objects can be destroyed after `done` without invalidating the token.
+- **Session wrapper and installer**: `assets/tessera-session` (`--backend tty` launcher with Wayland desktop env vars) and `scripts/install.sh` (installs `/usr/local/bin/tessera`, `/usr/local/bin/tessera-session`, and `/usr/share/wayland-sessions/tessera.desktop`; supports `PREFIX` / `DESTDIR` / `SESSION_DATADIR`). TTY operation on real hardware is still untested.
+
+### Known limitations (updated at M7)
 
 - **dmabuf scope**: `zwp_linux_dmabuf_v1` is advertised at v3 (no v4 `dmabuf_feedback`), LINEAR modifier only, and only for `ARGB8888`/`XRGB8888` single-plane buffers. Tiled/compressed modifiers, YUV multi-plane formats, and legacy `wl_drm` are **not supported**. NVIDIA proprietary drivers, multi-GPU, and HDR remain out of scope. Real TTY/KMS operation on physical GPUs is still untested in our WSL environment.
 - **SHM fallback & scaling**: SHM pixels are copied into CPU memory on commit and uploaded via `glTexImage2D`. Size interpolation scales the last committed texture until the client's new size commits.
-- **Unimplemented / partial**: drag-and-drop (`start_drag`), server-side cursors (client-side cursor surfaces only), XWayland, fraction-scale (fractional scaling of scale=1 client buffers is limited), and blur-behind (current blur is a 9-tap blur of the window content itself).
+- **Cursor scope**: cursor surfaces are rendered with software compositing on the GPU framebuffer (not a hardware KMS cursor plane); hotspot scaling is 1:1 logical pixels. Only the client under the pointer can keep its cursor active, and the cursor reverts to the fallback arrow over background or another client's window until that client calls `set_cursor`.
+- **Activation scope**: `xdg_activation_v1` tokens do not expire on a timer yet (bounded ring of 128 outstanding tokens) and accept any caller holding a valid token regardless of the requesting `set_surface` / `set_app_id` fields.
+- **Unimplemented / partial**: drag-and-drop (`start_drag`), XWayland, fraction-scale (fractional scaling of scale=1 client buffers is limited), and blur-behind (current blur is a 9-tap blur of the window content itself).
 
 ---
 
@@ -103,6 +111,7 @@ wlroots も Smithay も使わず、Wayland プロトコルの意味論・合成�
 - **TOML 設定とライブリロード（M3a）**: `gap`、`master_ratio`、`layout`、バネの `stiffness` / `damping`、`enabled`（アニメーション切替）、`border_width`、`focus_border_color`、`modifier.key`（`Alt` / `Super`）、`[[bindings]]` の `spawn` を設定ファイルから変更できます。保存の監視（400ms 間隔の mtime チェック）と `SIGHUP` で再読込し、構文エラーや値域外（例: `gap = 9999`）のときは前の設定を維持します。
 - **M5（2パス FBO・空間カメラ Overview・Grid・Layout_Edit）**: 窓ごとに一度オフスクリーン FBO へ描いてから専用シェーダーで画面へ合成する 2 パス描画（SDF 角丸・任意の 9 タップブラー・open 時のフェード＆スケール）を追加しました。`[effects] enabled = false` にすれば従来の直接 1 パス描画だけになります。`Alt+V` の Overview ではカメラが引いて全窓を俯瞰し、非選択窓を少し暗くして選択中の窓を紫の枠線で強調します（`hjkl`／矢印で選択移動、`Enter`／クリック／`Alt+V` で確定、`Esc` でキャンセル）。`Alt+L` の Layout_Edit では緑の枠線が付き、`h/j/k/l`（修飾キーなし）で分割比率を直接編集できます。`Alt+G` で Grid（近方形の格子配置）とマスター／スタックを切り替えられます。 `waybar` などの外部バーや壁紙クライアント向けに `zwlr_layer_shell_v1` を実装しています。4 レイヤー（`background` / `bottom` / `top` / `overlay`）、アンカー指定のサイズ決定、`set_exclusive_zone` によるタイル用の利用可能領域（usable area）の縮小、初回 `configure` と `ack_configure` の同期に対応しています。layer 窓はタイルツリーに入りません。
 - **M6（GPU dmabuf 取り込み `zwp_linux_dmabuf_v1`）**: dmabuf ベースの `wl_buffer` をコンポジターで受け取り、`eglCreateImageKHR`（`EGL_LINUX_DMA_BUF_EXT`）→ `glEGLImageTargetTexture2DOES` で GLES テクスチャへゼロコピー取り込みします（非対応環境では `mmap` コピーにフォールバック）。v3 プロトコル（`create`／`create_immed`・`modifier` イベント）を公開し、フォーマットは `ARGB8888`／`XRGB8888`、修飾子は `LINEAR` のみを広告します。`Y_INVERT` フラグの上下反転補正や、非対応 modifier の非致命 `failed` 通知・不正パラメータのプロトコルエラー拒否も実装しています。タイル化 modifier・YUV マルチプレーン・旧 `wl_drm` は未対応です。
+- **M7（サーバーサイドカーソル・`xdg_activation_v1`）**: `wl_pointer.set_cursor` で指定されたカーソルサーフェスを専用ロール（`TS_ROLE_CURSOR = 6`）で追跡し、hotspot を考慮した位置に最前面のソフトウェアカーソルとして描画します。NULL カーソルや未対応領域上では内蔵の白黒矢印カーソルに切り替わります。`xdg_activation_v1` による外部アプリからのフォーカス昇格（トークン使い捨て・推測困難なランダム鍵）にも対応しました。
 - **コピペ・プライマリセレクション（M3a）**: `wl_data_device`（`text/plain` 等）と `zwp_primary_selection`（中クリック貼り付け用）の両方に対応し、通常のテキストクリップボード操作が動きます（ドラッグ＆ドロップは未対応）。
 
 ### ライセンスと参考実装のルール
@@ -257,6 +266,31 @@ open_fade = true          # 新規窓のフェード＆スケール補間
 
 `tests/m6_dmabuf_client.c`（`memfd_create` によるテストパターン dmabuf）を 5 モード（`create`・`create_immed`・`Y_INVERT` 付き・未対応 modifier での `failed` 期待・不正 fourcc でのプロトコルエラー拒否）で同時起動し、少なくとも 3 窓が GPU（EGLImage）経路でテクスチャ化されたこと（`gpu_imports >= 3`）、2 パス FBO 描画・`[effects] enabled = false` の 1 パス直描き・Overview カメラのそれぞれで正しく描けることを検証して `[self-test] PASS` を出します。検証画像は `/tmp/m6_1_dmabuf_effects.ppm`・`/tmp/m6_2_dmabuf_no_effects.ppm`・`/tmp/m6_3_dmabuf_overview.ppm` に保存されます。
 
+### M7 の自動セルフテスト（カーソル・role 違反拒否・`xdg_activation_v1`）
+
+```bash
+./build/tessera --socket tessera-m7test --m7-test
+```
+
+`tests/m7_client.c` を `cursor`・`roleerr`・`act` の 3 モードで起動します。合成ポインタ移動で `wl_pointer.enter` を発生させて 32×32 クライアントカーソル（hotspot `16,8`、そこにシアン目印）をセットし、描画結果 PPM の hotspot 位置がシアン・周辺がマゼンタであることをピクセル単位で確認します。続けて `roleerr` クライアントが `xdg_toplevel` サーフェスに対して `set_cursor` を呼びプロトコルエラーで拒否されること、5.5 秒後の `NULL` カーソルで内蔵フォールバック矢印へ切り替わり矢印の白塗り・黒輪郭ピクセルが確認できることを検証します。最後に `act` クライアントがトークン発行 → token object 破棄 → `activate` で別窓へキーボードフォーカスが移ること（`accepted=1`）、同じトークンの再利用と未知トークンがどちらも非致命で無視されること（`ignored=2`）を確認して `[self-test] PASS` を出します。画像は `/tmp/m7_1_client_cursor.ppm`・`/tmp/m7_2_fallback_cursor.ppm` に保存されます。
+
+### インストールとセッション起動（M7）
+
+ビルド後に以下でシステムへインストールできます（`DESTDIR` によるパッケージング用ステージング、`PREFIX` の変更に対応）。
+
+```bash
+# デフォルト（/usr/local）へインストール
+sudo ./scripts/install.sh
+
+# パッケージ作成用に一時ディレクトリへ展開
+DESTDIR=/tmp/pkg PREFIX=/usr ./scripts/install.sh
+```
+
+配置物:
+- `$(PREFIX)/bin/tessera` — コンポジター本体
+- `$(PREFIX)/bin/tessera-session` — TTY 起動ラッパー（`--backend tty` を付けて本体を exec、Wayland 向け環境変数を設定）
+- `/usr/share/wayland-sessions/tessera.desktop` — ディスプレイマネージャー向けセッション定義（`Exec=<PREFIX>/bin/tessera-session`）
+
 ### TTY バックエンドでの実行（`--backend tty`、実機未検証）
 
 実機の TTY コンソール（`chvt` で切り替えた VT 上）から直接起動する場合：
@@ -294,5 +328,6 @@ WAYLAND_DISPLAY=tessera-0 quickshell -p /path/to/shell.qml
 | M4 | TTY 実機バックエンド（libseat + DRM + GBM + libinput）実装・`--backend tty`（完了。実機 KMS 検証は残課題） |
 | M5 | 2パスシェーダー・空間カメラ Overview・Grid・Layout_Edit の本実装（完了。効果の設定切替対応） |
 | M6 | `zwp_linux_dmabuf_v1`（v3・LINEAR）と EGLImage GPU 取り込み・mmap フォールバック（完了。実機 TTY 上での検証・modifier 拡張は残課題） |
+| M7 | サーバーサイドカーソル（ロール 6・hotspot・フォールバック矢印）・`xdg_activation_v1`・セッションスクリプト／`install.sh`（完了） |
 
 詳細は [`DESIGN.md`](./DESIGN.md) を参照してください。

@@ -69,6 +69,8 @@ typedef struct ts_surface_ctx {
     struct ts_server *server;
 } ts_surface_ctx;
 
+#define TS_ROLE_CURSOR 6
+
 struct seat_client {
     struct wl_list link;
     struct wl_listener destroy_listener;
@@ -121,6 +123,20 @@ struct ts_server {
     void *data_user;
 
     struct wl_global *g_linux_dmabuf;
+
+    /* M7: cursor & activation */
+    uint64_t cursor_surface_id;
+    struct wl_client *cursor_owner_client;
+    int32_t cursor_hx, cursor_hy;
+    int cursor_set_total;
+    void (*cursor_change_cb)(void *user, uint64_t cursor_surface_id, int32_t hx, int32_t hy);
+    void *cursor_change_user;
+    struct wl_global *g_xdg_activation;
+    struct ts_act_token *act_tokens;
+    int activation_issued_total, activation_accepted_total, activation_ignored_total;
+    void (*on_surface_activate)(void *user, uint64_t surface_id);
+    void *activation_user;
+
     int dmabuf_created_total;
     int dmabuf_gpu_import_total;
     int dmabuf_mmap_import_total;
@@ -145,8 +161,14 @@ void ts_flush_frame_callbacks(ts_surface_ctx *sc);
 int ts_xdg_init(ts_server *s);
 /* dmabuf_shim.c */
 int ts_dmabuf_init(ts_server *s);
+int ts_activation_init(ts_server *s);
+void ts_activation_cleanup(ts_server *s);
 int ts_dmabuf_is_buffer(struct wl_resource *buf);
 int ts_dmabuf_buffer_size(struct wl_resource *buf, int32_t *out_w, int32_t *out_h);
+/* cursor_shim.c */
+void ts_cursor_handle_set_cursor(struct wl_client *client, struct wl_resource *r,
+                                 uint32_t serial, struct wl_resource *surface,
+                                 int32_t hx, int32_t hy);
 int ts_xdg_on_surface_commit(ts_surface_ctx *sc);
 void ts_xdg_on_surface_destroyed(ts_surface_ctx *sc);
 

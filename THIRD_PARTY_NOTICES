@@ -33,6 +33,10 @@ compositors (such as LieraOS/odin-compositor or niri) is copied or translated.
    - protocols/xdg-output-unstable-v1.xml (zxdg_output_manager_v1)
      License: MIT (license text is in the XML <copyright> element)
      Copyright © 2017 Red Hat Inc.
+   - protocols/xdg-activation-v1.xml (xdg_activation_v1 / xdg_activation_token_v1)
+     License: MIT (license text and copyright list are in the XML <copyright> element)
+     Copyright © 2020 Aleix Pol Gonzalez <aleixpol@kde.org>
+     Copyright © 2020 Carlos Garnacho <carlosg@gnome.org>
    - protocols/virtual-keyboard-unstable-v1.xml (zwp_virtual_keyboard_v1)
      License: MIT (license text and copyright list are in the XML <copyright> element)
      Copyright © 2008-2011 Kristian Høgsberg

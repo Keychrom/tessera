@@ -4,3 +4,5 @@
 *.h text eol=lf
 *.odin text eol=lf
 *.desktop text eol=lf
+*.xml text eol=lf
+tessera-session text eol=lf

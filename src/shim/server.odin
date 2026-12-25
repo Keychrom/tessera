@@ -181,6 +181,15 @@ foreign shim_lib {
     ts_dmabuf_gpu_import_count :: proc(s: rawptr) -> c.int ---
     ts_dmabuf_mmap_import_count :: proc(s: rawptr) -> c.int ---
     ts_dmabuf_created_count :: proc(s: rawptr) -> c.int ---
+
+    ts_cursor_set_change_cb :: proc(s: rawptr, cb: proc "c" (user: rawptr, cursor_surface_id: u64, hx: i32, hy: i32), user: rawptr) ---
+    ts_cursor_get_state :: proc(s: rawptr, out_hx, out_hy: ^i32) -> u64 ---
+    ts_cursor_set_count :: proc(s: rawptr) -> c.int ---
+    ts_surface_role :: proc(s: rawptr, surface_id: u64) -> c.int ---
+    ts_server_set_activate_cb :: proc(s: rawptr, cb: proc "c" (user: rawptr, surface_id: u64), user: rawptr) ---
+    ts_activation_issued_count :: proc(s: rawptr) -> c.int ---
+    ts_activation_accepted_count :: proc(s: rawptr) -> c.int ---
+    ts_activation_ignored_count :: proc(s: rawptr) -> c.int ---
     ts_positioner_compute :: proc(size_wh: [^]i32, anchor_xywh: [^]i32, anchor: u32, gravity: u32, adj: u32, offset_x: i32, offset_y: i32, parent_w: i32, parent_h: i32, out_x: ^i32, out_y: ^i32, out_w: ^i32, out_h: ^i32) -> c.int ---
 }
 

@@ -272,8 +272,8 @@ static void surface_handle_commit(struct wl_client *client, struct wl_resource *
         return;
     }
 
-    /* IME input popup surface (role 5): plain wl_surface buffer, compositor-positioned. */
-    if (sc->role == 5) {
+    /* IME input popup surface (role 5) or cursor surface (role 6): plain wl_surface buffer, compositor-positioned. */
+    if (sc->role == 5 || sc->role == TS_ROLE_CURSOR) {
         surface_release_current(sc);
         sc->current_buffer = sc->pending_buffer;
         sc->pending_buffer = NULL;
@@ -394,6 +394,10 @@ static void surface_on_destroy(struct wl_listener *l, void *data) {
     }
     if (srv->ptr_focus_id == sid) {
         srv->ptr_focus_id = 0;
+    }
+    if (srv->cursor_surface_id == sid) {
+        srv->cursor_surface_id = 0;
+        srv->cursor_owner_client = NULL;
     }
     if (srv->hooks.on_surface_destroyed) {
         srv->hooks.on_surface_destroyed(srv->user, sid);
@@ -612,12 +616,7 @@ static const struct wl_keyboard_interface kb_impl = { .release = kb_handle_relea
 
 static void ptr_handle_set_cursor(struct wl_client *client, struct wl_resource *r,
                                   uint32_t serial, struct wl_resource *surface, int32_t hx, int32_t hy) {
-    (void)client; (void)r; (void)serial; (void)hx; (void)hy;
-    ts_server *srv = g_active_server;
-    if (surface && srv) {
-        ts_surface_ctx *sc = ts_server_find_surface_by_wl(srv, surface);
-        if (sc && sc->role == 0) sc->role = 3;
-    }
+    ts_cursor_handle_set_cursor(client, r, serial, surface, hx, hy);
 }
 static void ptr_handle_release(struct wl_client *client, struct wl_resource *r) {
     (void)client;
@@ -844,6 +843,18 @@ void ts_pointer_send_motion(ts_server *s, uint64_t surface_id, int32_t screen_x,
         }
         if (ver >= 5) wl_pointer_send_frame(ksc->pointer);
     }
+    if (s->ptr_focus_id != surface_id || surface_id == 0) {
+        /* Focus changed (or pointer over compositor background): drop previous client cursor
+           so the fallback cursor is shown until the new focus client calls set_cursor. */
+        struct wl_client *cur_c = NULL;
+        if (s->ptr_focus_id) {
+            ts_surface_ctx *fsc = ts_server_find_surface(s, s->ptr_focus_id);
+            if (fsc && fsc->wl_res) cur_c = wl_resource_get_client(fsc->wl_res);
+        }
+        if (!cur_c || cur_c != s->cursor_owner_client) {
+            s->cursor_surface_id = 0;
+        }
+    }
     ts_server_flush_clients(s);
 }
 
@@ -1034,7 +1045,7 @@ ts_server *ts_server_create(const char *socket_name, char *out_socket, size_t ou
     }
     g_active_server = s;
 
-    if (ts_xdg_init(s) != 0 || ts_data_device_init(s) != 0 || ts_layer_shell_init(s) != 0 || ts_ime_init(s) != 0 || ts_xdg_output_init(s) != 0 || ts_dmabuf_init(s) != 0) {
+    if (ts_xdg_init(s) != 0 || ts_data_device_init(s) != 0 || ts_layer_shell_init(s) != 0 || ts_ime_init(s) != 0 || ts_xdg_output_init(s) != 0 || ts_dmabuf_init(s) != 0 || ts_activation_init(s) != 0) {
         wl_display_destroy(display);
         free(s);
         return NULL;
@@ -1100,6 +1111,7 @@ void *ts_server_get_xkb_keymap(ts_server *s) { return s ? s->xkb_keymap : NULL; 
 
 void ts_server_destroy(ts_server *s) {
     if (!s) return;
+    ts_activation_cleanup(s);
     wl_display_destroy_clients(s->display);
     wl_display_destroy(s->display);
     if (s->keymap_fd >= 0) close(s->keymap_fd);

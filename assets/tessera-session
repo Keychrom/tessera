@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Session wrapper for running tessera directly on a TTY (e.g. from a display manager).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+TESSERA_BIN="${TESSERA_BIN:-$SCRIPT_DIR/tessera}"
+if [[ ! -x "$TESSERA_BIN" ]]; then
+    TESSERA_BIN="$(command -v tessera || true)"
+fi
+if [[ -z "$TESSERA_BIN" || ! -x "$TESSERA_BIN" ]]; then
+    echo "tessera-session: tessera binary not found" >&2
+    exit 1
+fi
+
+export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-wayland}"
+export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-tessera}"
+export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-tessera}"
+export DESKTOP_SESSION="${DESKTOP_SESSION:-tessera}"
+export MOZ_ENABLE_WAYLAND="${MOZ_ENABLE_WAYLAND:-1}"
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland}"
+export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland}"
+
+exec "$TESSERA_BIN" --backend tty "$@"

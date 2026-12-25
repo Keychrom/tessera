@@ -48,6 +48,7 @@ Window_Item :: struct {
     is_xrgb:      bool,
     tex_vflip:    bool,
     is_dmabuf:    bool,
+    is_cursor:    bool,
 
     // Spring-driven visual geometry (logical geometry commits instantly)
     spring_x:     anim.Spring,
@@ -120,6 +121,7 @@ App :: struct {
     overview_hover_pending: bool,
     m5_test:        bool,
     m6_test:        bool,
+    m7_test:        bool,
     m5_popup_focus_paused: bool,
     fx_draws_last_frame: int,
     direct_draws_last_frame: int,
@@ -390,6 +392,22 @@ on_surface_committed :: proc "c" (user: rawptr, surface_id: u64, width: i32, hei
     if has_buffer != 0 && width > 0 && height > 0 {
         w.record.width = width
         w.record.height = height
+    }
+    if w.is_cursor || shim.ts_surface_role(app.server, surface_id) == 6 {
+        w.is_cursor = true
+        w.is_toplevel = false
+        w.is_popup = false
+        w.is_subsurface = false
+        w.record.has_buffer = (has_buffer != 0)
+        if width > 0 && height > 0 {
+            w.record.width = width
+            w.record.height = height
+        }
+        w.record.mapped = false
+        w.record.state = .Created
+        w.needs_upload = true
+        request_redraw()
+        return
     }
     if w.is_subsurface {
         if has_buffer != 0 {
@@ -1676,6 +1694,14 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
     }
     if ime_pid != 0 do app.m3b_ime_popup_drawn = true
 
+    draw_software_cursor()
+
+    if m7_shot_name != "" && !m7_shot_done {
+        m5_save(m7_shot_name)
+        m7_shot_name = ""
+        m7_shot_done = true
+    }
+
     if dump_frame_path != "" && !dump_frame_saved {
         if now_since_start_ms() >= dump_at_ms {
             if save_frontbuffer_ppm(dump_frame_path) do dump_frame_saved = true
@@ -2129,6 +2155,328 @@ m6_self_test_cb :: proc "c" (data: rawptr) -> c.int {
 }
 
 
+// --- M7: server-side software cursor & xdg_activation_v1 ---
+
+fallback_cursor_tex: u32
+
+on_cursor_change :: proc "c" (user: rawptr, cursor_surface_id: u64, hx: i32, hy: i32) {
+    context = runtime.default_context()
+    _ = user
+    if cursor_surface_id != 0 {
+        w := ensure_non_toplevel_item(cursor_surface_id, .Created)
+        if w != nil {
+            w.is_cursor = true
+            w.is_toplevel = false
+            w.is_popup = false
+            w.is_subsurface = false
+            w.record.mapped = false
+            w.record.state = .Created
+        }
+    }
+    fmt.printf("[tessera] server cursor changed: surface=%d hotspot=(%d,%d)\n", cursor_surface_id, hx, hy)
+    request_redraw()
+}
+
+on_surface_activate_cb :: proc "c" (user: rawptr, surface_id: u64) {
+    context = runtime.default_context()
+    _ = user
+    w := find_item(surface_id)
+    if w == nil || !w.is_toplevel || !w.record.mapped do return
+    focus_window(surface_id)
+    fmt.printf("[tessera] xdg_activation focused surface id=%d\n", surface_id)
+    request_redraw()
+}
+
+ensure_fallback_cursor_tex :: proc() -> u32 {
+    if fallback_cursor_tex != 0 do return fallback_cursor_tex
+    pixels: [scene.CURSOR_ARROW_W * scene.CURSOR_ARROW_H]u32
+    for y in 0..<int(scene.CURSOR_ARROW_H) {
+        for x in 0..<int(scene.CURSOR_ARROW_W) {
+            pixels[y * int(scene.CURSOR_ARROW_W) + x] = scene.cursor_arrow_pixel(i32(x), i32(y))
+        }
+    }
+    fallback_cursor_tex = render.upload_surface_texture(app.renderer, 0xFFFF000000000001, &pixels[0],
+        scene.CURSOR_ARROW_W, scene.CURSOR_ARROW_H)
+    return fallback_cursor_tex
+}
+
+draw_software_cursor :: proc() {
+    if app.mode == .Overview do return
+    hx: i32 = scene.CURSOR_ARROW_HOTSPOT_X
+    hy: i32 = scene.CURSOR_ARROW_HOTSPOT_Y
+    cid := shim.ts_cursor_get_state(app.server, &hx, &hy)
+    if cid != 0 {
+        if cw := find_item(cid); cw != nil && cw.tex_uploaded && cw.tex_id != 0 {
+            render.draw_rect_tex(app.renderer, app.out_w, app.out_h,
+                f32(ptr_last_x - hx), f32(ptr_last_y - hy), f32(cw.tex_w), f32(cw.tex_h),
+                1.0, false, 0, 0, 0, 1, !cw.is_xrgb, 0.0, v1_of(cw.tex_vflip), 1.0, v2_of(cw.tex_vflip), cw.tex_id)
+            return
+        }
+    }
+    tid := ensure_fallback_cursor_tex()
+    if tid == 0 do return
+    render.draw_rect_tex(app.renderer, app.out_w, app.out_h,
+        f32(ptr_last_x - scene.CURSOR_ARROW_HOTSPOT_X), f32(ptr_last_y - scene.CURSOR_ARROW_HOTSPOT_Y),
+        scene.CURSOR_ARROW_W, scene.CURSOR_ARROW_H,
+        1.0, false, 0, 0, 0, 1, true, 0.0, 0.0, 1.0, 1.0, tid)
+}
+
+m7_ticks := 0
+m7_stage := 0
+m7_stage_tick := 0
+m7_ptr_x: i32 = 0
+m7_ptr_y: i32 = 0
+m7_retries := 0
+m7_shot_name: string = ""
+m7_shot_done: bool = false
+
+m7_fail :: proc(msg: string) {
+    fmt.eprintf("[m7-test] FAIL: %s\n", msg)
+    app.self_test_failed = true
+    shim.ts_server_stop(app.server)
+}
+
+m7_spawn :: proc(mode, tag: string) {
+    bin := find_test_binary("m7_client")
+    if bin == "" {
+        m7_fail("m7_client binary not found")
+        return
+    }
+    log_path := fmt.tprintf("/tmp/tessera-m7-%s.log", tag)
+    os.remove(log_path)
+    cmd_str := fmt.tprintf(`"%s" "%s" > "%s" 2>&1`, bin, mode, log_path)
+    cmd_c := strings.clone_to_cstring(cmd_str, context.temp_allocator)
+    pid := shim.ts_spawn_command(cstring(&app.socket_name[0]), cmd_c)
+    fmt.printf("[m7-test] spawned m7_client %s pid=%d log=%s\n", mode, pid, log_path)
+}
+
+m7_read_log :: proc(tag: string) -> string {
+    p := fmt.tprintf("/tmp/tessera-m7-%s.log", tag)
+    data, err := os.read_entire_file(p, context.temp_allocator)
+    if err != nil do return ""
+    return string(data)
+}
+
+m7_ppm_pixel :: proc(name: string, px, py: i32) -> (r, g, b: u8, ok: bool) {
+    path := fmt.tprintf("/tmp/%s", name)
+    data, err := os.read_entire_file(path, context.temp_allocator)
+    if err != nil || len(data) < 32 do return 0, 0, 0, false
+    // Header: P6\n<w> <h>\n255\n
+    idx := 0
+    idx = 2 // skip P6
+    for idx < len(data) && data[idx] == '\n' do idx += 1
+    w_start := idx
+    for idx < len(data) && data[idx] != ' ' do idx += 1
+    w_val := 0
+    for k in w_start..<idx do w_val = w_val * 10 + int(data[k] - '0')
+    idx += 1
+    h_start := idx
+    for idx < len(data) && data[idx] != '\n' do idx += 1
+    h_val := 0
+    for k in h_start..<idx do h_val = h_val * 10 + int(data[k] - '0')
+    // idx currently at newline after height; advance past it, then skip maxval line
+    idx += 1
+    for idx < len(data) && data[idx] != '\n' do idx += 1
+    idx += 1
+    if w_val <= 0 || h_val <= 0 || px < 0 || py < 0 || px >= i32(w_val) || py >= i32(h_val) do return 0, 0, 0, false
+    off := idx + int(py * i32(w_val) + px) * 3
+    if off + 2 >= len(data) do return 0, 0, 0, false
+    return data[off], data[off + 1], data[off + 2], true
+}
+
+m7_request_shot :: proc(name: string) {
+    m7_shot_name = name
+    m7_shot_done = false
+    request_redraw()
+}
+
+m7_self_test_cb :: proc "c" (data: rawptr) -> c.int {
+    context = runtime.default_context()
+    _ = data
+    m7_ticks += 1
+    t := m7_ticks
+
+    if t > 320 {
+        m7_fail(fmt.tprintf("global timeout at stage=%d", m7_stage))
+        return 1
+    }
+
+    switch m7_stage {
+    case 0:
+        app.cfg.anim_enabled = false
+        app.cfg.fx_enabled = false
+        apply_layout()
+        for i in 0..<6 { _ = step_springs(0.25) }
+        m7_spawn("cursor", "cur")
+        m7_spawn("roleerr", "role")
+        m7_stage = 1
+        m7_stage_tick = t
+        return 0
+
+    case 1:
+        // Find mapped cursor main window (400x300; roleerr is 320x200)
+        mw: ^Window_Item = nil
+        for i in 0..<app.win_count {
+            w := &app.windows[i]
+            if !w.is_cursor && w.record.mapped && w.record.width == 400 && w.record.height == 300 {
+                mw = w
+                break
+            }
+        }
+        if mw == nil {
+            if t - m7_stage_tick > 80 {
+                m7_fail("cursor main window (400x300) did not map")
+                return 1
+            }
+            request_redraw()
+            return 0
+        }
+        for i in 0..<6 { _ = step_springs(0.25) }
+        r := window_screen_rect(mw)
+        tx := i32(r.x + 140)
+        ty := i32(r.y + 140)
+        if tx < 5 do tx = 60
+        if ty < 5 do ty = 60
+        m7_ptr_x, m7_ptr_y = tx, ty
+        nested_on_ptr_motion(nil, tx, ty, u32(time_ms_now()))
+        request_redraw()
+        m7_stage = 2
+        m7_stage_tick = t
+        fmt.printf("[m7-test] cursor main window id=%d at (%.1f,%.1f); moved pointer to (%d,%d)\n", mw.id, r.x, r.y, tx, ty)
+        return 0
+
+    case 2:
+        role_log := m7_read_log("role")
+        if !strings.contains(role_log, "M7_ROLEERR_REJECTED") {
+            if t - m7_stage_tick > 100 {
+                m7_fail("roleerr client did not report protocol error")
+                return 1
+            }
+            request_redraw()
+            return 0
+        }
+        hx, hy: i32 = 0, 0
+        cid := shim.ts_cursor_get_state(app.server, &hx, &hy)
+        cw := find_item(cid) if cid != 0 else nil
+        if cid == 0 || hx != 16 || hy != 8 || cw == nil || !cw.tex_uploaded || cw.tex_w != 32 || cw.tex_h != 32 {
+            if t - m7_stage_tick > 100 {
+                m7_fail(fmt.tprintf("cursor not ready: cid=%d hx=%d hy=%d", cid, hx, hy))
+                return 1
+            }
+            request_redraw()
+            return 0
+        }
+        fmt.printf("[m7-test] client cursor active: cid=%d hx=%d hy=%d role=%d\n", cid, hx, hy, shim.ts_surface_role(app.server, cid))
+        m7_request_shot("m7_1_client_cursor.ppm")
+        m7_stage = 3
+        m7_stage_tick = t
+        return 0
+
+    case 3:
+        if !m7_shot_done {
+            request_redraw()
+            return 0
+        }
+        // Hotspot is (16,8); cyan marker occupies local (16..19, 8..11) -> screen (ptr_x..ptr_x+3, ptr_y..ptr_y+3)
+        r1, g1, b1, ok1 := m7_ppm_pixel("m7_1_client_cursor.ppm", m7_ptr_x, m7_ptr_y)
+        r2, g2, b2, ok2 := m7_ppm_pixel("m7_1_client_cursor.ppm", m7_ptr_x - 10, m7_ptr_y - 4)
+        cyan_ok := ok1 && r1 < 60 && g1 > 220 && b1 > 220
+        mag_ok := ok2 && r2 > 220 && g2 < 60 && b2 > 220
+        fmt.printf("[m7-test] client cursor pixels: tip=(%d,%d,%d) left=(%d,%d,%d)\n", r1, g1, b1, r2, g2, b2)
+        if !cyan_ok || !mag_ok {
+            m7_retries += 1
+            if m7_retries <= 5 {
+                m7_request_shot("m7_1_client_cursor.ppm")
+                return 0
+            }
+            m7_fail("client cursor pixels did not match expected hotspot geometry")
+            return 1
+        }
+        m7_retries = 0
+        m7_stage = 4
+        m7_stage_tick = t
+        return 0
+
+    case 4:
+        // Client sets NULL cursor 5.5s after first set_cursor
+        cur_log := m7_read_log("cur")
+        cid := shim.ts_cursor_get_state(app.server, nil, nil)
+        if strings.contains(cur_log, "M7_NULL_CURSOR_OK") && cid == 0 && int(shim.ts_cursor_set_count(app.server)) >= 2 {
+            m7_request_shot("m7_2_fallback_cursor.ppm")
+            m7_stage = 5
+            m7_stage_tick = t
+            return 0
+        }
+        if t - m7_stage_tick > 150 {
+            m7_fail("NULL cursor transition did not occur")
+            return 1
+        }
+        request_redraw()
+        return 0
+
+    case 5:
+        if !m7_shot_done {
+            request_redraw()
+            return 0
+        }
+        // Fallback arrow hotspot (1,1): local (4,5) -> screen (ptr_x + 3, ptr_y + 4) is white; tip (1,1) -> (ptr_x, ptr_y) dark outline
+        wr, wg, wb, wok := m7_ppm_pixel("m7_2_fallback_cursor.ppm", m7_ptr_x + 1, m7_ptr_y + 4)
+        or_, og, ob, ook := m7_ppm_pixel("m7_2_fallback_cursor.ppm", m7_ptr_x, m7_ptr_y)
+        white_ok := wok && wr > 230 && wg > 230 && wb > 230
+        outline_ok := ook && or_ < 80 && og < 80 && ob < 80
+        fmt.printf("[m7-test] fallback cursor pixels: white=(%d,%d,%d) tip=(%d,%d,%d)\n", wr, wg, wb, or_, og, ob)
+        if !white_ok || !outline_ok {
+            m7_retries += 1
+            if m7_retries <= 5 {
+                m7_request_shot("m7_2_fallback_cursor.ppm")
+                return 0
+            }
+            m7_fail("fallback cursor pixels did not match expected arrow shape")
+            return 1
+        }
+        m7_retries = 0
+        m7_spawn("act", "act")
+        m7_stage = 6
+        m7_stage_tick = t
+        return 0
+
+    case 6:
+        act_log := m7_read_log("act")
+        s2_ok := strings.contains(act_log, "M7_ACT_S2_FOCUSED")
+        reuse_ok := strings.contains(act_log, "M7_ACT_REUSE_IGNORED")
+        unk_ok := strings.contains(act_log, "M7_ACT_UNKNOWN_IGNORED")
+        if s2_ok && reuse_ok && unk_ok {
+            issued := int(shim.ts_activation_issued_count(app.server))
+            accepted := int(shim.ts_activation_accepted_count(app.server))
+            ignored := int(shim.ts_activation_ignored_count(app.server))
+            focused_act2 := false
+            for i in 0..<app.win_count {
+                w := &app.windows[i]
+                if w.id == app.focused_id && w.record.mapped && w.record.width == 360 && w.record.height == 260 {
+                    focused_act2 = true
+                    break
+                }
+            }
+            fmt.printf("[m7-test] activation summary: issued=%d accepted=%d ignored=%d focused_act=%v\n",
+                issued, accepted, ignored, focused_act2)
+            if issued != 1 || accepted != 1 || ignored != 2 || !focused_act2 {
+                m7_fail("activation counters or focused window mismatch")
+                return 1
+            }
+            fmt.println("[self-test] PASS")
+            shim.ts_server_stop(app.server)
+            return 1
+        }
+        if t - m7_stage_tick > 120 {
+            m7_fail("activation client did not finish expected steps in time")
+            return 1
+        }
+        request_redraw()
+        return 0
+    }
+    return 0
+}
+
 dump_frame_timer_cb :: proc "c" (data: rawptr) -> c.int {
     context = runtime.default_context()
     if dump_frame_saved do return 1
@@ -2220,6 +2568,8 @@ main :: proc() {
             app.m3_test = true
         } else if args[i] == "--m6-test" {
             app.m6_test = true
+        } else if args[i] == "--m7-test" {
+            app.m7_test = true
         } else if args[i] == "--m5-test" {
             app.m5_test = true
         } else if args[i] == "--m3b-test" {
@@ -2344,6 +2694,8 @@ main :: proc() {
         on_ime_cursor_rect   = on_ime_cursor_rect,
     }
     shim.ts_server_set_ime_hooks(app.server, &ime_hooks, nil)
+    shim.ts_cursor_set_change_cb(app.server, on_cursor_change, nil)
+    shim.ts_server_set_activate_cb(app.server, on_surface_activate_cb, nil)
     shim.ts_server_set_sighup_callback(app.server, reload_config_cb, nil)
     if dump_frame_path != "" {
         shim.ts_server_add_timer(app.server, 250, dump_frame_timer_cb, nil)
@@ -2450,6 +2802,13 @@ main :: proc() {
         app.cam.cx = f32(app.out_w) * 0.5
         app.cam.cy = f32(app.out_h) * 0.5
         shim.ts_server_add_timer(app.server, 1000, m6_self_test_cb, nil)
+    }
+    if app.m7_test {
+        app.self_test_failed = false
+        app.cam.zoom = 1
+        app.cam.cx = f32(app.out_w) * 0.5
+        app.cam.cy = f32(app.out_h) * 0.5
+        shim.ts_server_add_timer(app.server, 100, m7_self_test_cb, nil)
     }
     if app.m5_test {
         app.self_test_failed = false

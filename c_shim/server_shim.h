@@ -64,6 +64,18 @@ int ts_dmabuf_created_count(ts_server *s);
 
 uint64_t ts_surface_lookup_by_resource(ts_server *s, void *wl_surface_resource);
 
+/* M7: cursor & activation */
+void ts_cursor_set_change_cb(ts_server *s,
+                             void (*cb)(void *user, uint64_t cursor_surface_id, int32_t hx, int32_t hy),
+                             void *user);
+uint64_t ts_cursor_get_state(ts_server *s, int32_t *out_hx, int32_t *out_hy);
+int ts_cursor_set_count(ts_server *s);
+int ts_surface_role(ts_server *s, uint64_t surface_id);
+void ts_server_set_activate_cb(ts_server *s, void (*cb)(void *user, uint64_t surface_id), void *user);
+int ts_activation_issued_count(ts_server *s);
+int ts_activation_accepted_count(ts_server *s);
+int ts_activation_ignored_count(ts_server *s);
+
 /* Keyboard / focus delivery */
 void ts_keyboard_set_focus(ts_server *s, uint64_t surface_id);
 void ts_keyboard_clear_focus(ts_server *s);

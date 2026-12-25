@@ -1,4 +1,6 @@
-# Waylandコンポジター 設計書（公開版 v0.10）
+# Waylandコンポジター 設計書（公開版 v0.11）
+
+> **進捗メモ（v0.11）**: M7 としてサーバーサイドカーソル（`wl_pointer.set_cursor` の role 検証・cursor ロール 6・hotspot 反映・NULL 時の内蔵フォールバック矢印描画）と `xdg_activation_v1` v1（使い捨てランダムトークンによるフォーカス昇格）を実装した。あわせて TTY 起動ラッパー `assets/tessera-session` とインストーラ `scripts/install.sh`（`/usr/share/wayland-sessions/tessera.desktop` 配置）を整備し、`--m7-test` でカーソル画像・role 変更プロトコルエラー・トークン使い回し拒否を自動検証した。詳細は §16 に記載。
 
 > **進捗メモ（v0.10）**: M6 として `zwp_linux_dmabuf_v1`（v3 広告）を実装し、GPU dmabuf バッファを `eglCreateImageKHR`（`EGL_LINUX_DMA_BUF_EXT`）→ `glEGLImageTargetTexture2DOES` で GLES テクスチャへゼロコピー取り込みできるようにした。初期範囲は `DRM_FORMAT_ARGB8888` / `DRM_FORMAT_XRGB8888`・単一プレーン・`DRM_FORMAT_MOD_LINEAR` に絞り、EGLImage 化できない環境向けに `mmap` コピーのフォールバックも備える。`y_invert` フラグによる UV 反転、非広告 modifier の非致命 `failed`、不正フォーマットのプロトコルエラー拒否を `--m6-test` で検証した。詳細は §15 に記載。
 
@@ -688,3 +690,60 @@ M3 を一度に実装すると検証対象が大きくなりすぎるため、�
 - **`wl_drm` は未実装**: `zwp_linux_dmabuf_v1` のみの公開。`wl_drm` しか使わない古いクライアントは dmabuf を使えない。
 - **実機 TTY／実 DRM GPU 上のクライアント検証は未実施**: WSLg（llvmpipe）上の検証であり、KMS スキャンアウト用 dmabuf・実 GPU の GBM バッファ取り込みは実機 TTY 環境で確認する必要がある（§13.5 の TTY 残課題とセット）。
 - **CPU `mmap` フォールバック経路の自動テストは未実行**: WSLg では常に GPU（EGLImage）経路が成功したため、`mmap` 経路はコード上の実装確認にとどまる。将来 `--disable-dmabuf-import` のようなデバッグフラグを用意すると強制検証しやすい。
+## 16. M7 実装の設計記録（サーバーサイドカーソル・`xdg_activation_v1`・セッション整備）
+
+### 16.1 サーバーサイドカーソル（`c_shim/cursor_shim.c` / `src/scene/cursor_arrow.odin`）
+
+- **背景**: M6 までの `ptr_handle_set_cursor` は、渡されたサーフェスを `role = 3`（subsurface）に書き換えるだけで、カーソルとしての描画・hotspot オフセット・`NULL` 指定時の既定カーソルが一切実装されていなかった。Toplevel サーフェスを誤って `set_cursor` に渡しても拒否されず、タイルツリーが壊れる可能性があった。
+- **カーソルロール `TS_ROLE_CURSOR = 6`**（`shim_internal.h`）:
+  - `ts_cursor_handle_set_cursor` は `set_cursor` を受けると、まず `ksc->server`（`wl_resource_get_user_data` 経由の `seat_client`）から `ts_server` を取得する（`server_shim.c` の `static g_active_server` は別ファイルから参照しない）。
+  - `surface != NULL` の場合、`wl_resource_get_client` が呼び出し元 `wl_pointer` の client と一致するか確認し、異なれば `WL_DISPLAY_ERROR_INVALID_OBJECT` を送出する。
+  - サーフェスの現在ロールが `0`（未ロール）または `TS_ROLE_CURSOR`（6）以外なら、サーフェスロールは一度決めると変更不可という Wayland の規約に従い、`sc->wl_res` に致命的プロトコルエラー（`WL_SURFACE_ERROR_INVALID_SIZE`＝role 違反に使用）を送る。`xdg_toplevel`（role 1）・popup（2）・subsurface（3）・layer（4）・IME popup（5）はすべて拒否される。
+  - 合法な場合は `sc->role = TS_ROLE_CURSOR` とし、`sub_parent = NULL` にしてサブサーフェス経路から外す。`srv->cursor_surface_id`・`cursor_owner_client`・`cursor_hx`・`cursor_hy`・`cursor_set_total` を更新し、登録された変更コールバック（`ts_cursor_set_change_cb`）を呼んで Odin 側へ通知する。
+- **commit とアイテム管理**:
+  - `server_shim.c` の commit 処理で `sc->role == 5`（IME popup）に加え `TS_ROLE_CURSOR` も同一のプレーンサーフェス経路で処理し、`on_surface_committed(id, w, h, has_buffer)` を発火する。
+  - Odin 側（`src/main.odin`）では `Window_Item.is_cursor` フラグを追加し、`on_cursor_change` と `on_surface_committed` のどちらで先に来てもカーソル面を識別できるようにする（`ts_surface_role == 6` も併用）。カーソル面は `record.state = .Created`・`record.mapped = false` とし、**タイルツリーにもヒットテストにも popup／layer 描画にも入れない**。`has_buffer` と `needs_upload` のみセットし、既存の SHM テクスチャアップロードループ（`upload_surface_texture`、ARGB8888 は premultiplied）で通常のテクスチャに載せる。
+  - `on_surface_destroyed` で `Window_Item` 配列から除去する（`tree_remove` は未挿入 id では無害）。C 側でも `surface_on_destroy`・`ts_pointer_send_motion`（フォーカス変更時に `cursor_owner_client` と一致しないとき）・`ts_cursor_get_state` の各所で破棄済み／所有権外のカーソル id を 0 にクリアする。
+- **描画位置とフォールバック矢印**:
+  - `redraw_callback` の最後（IME 候補窓の後・`swap` 前）に `draw_software_cursor()` を呼び、最前面にソフトウェアカーソルを描く。`ts_cursor_get_state` が非 0 を返し、かつ対象 `Window_Item.tex_uploaded` が真なら `(ptr_last_x - hx, ptr_last_y - hy)` にそのテクスチャ（`cw.tex_w × cw.tex_h`）を描く。
+  - カーソル未設定（`cursor_surface_id == 0`）、またはクライアントのテクスチャがまだアップロードされていない間は、内蔵の 24×24 矢印（`src/scene/cursor_arrow.odin` の純粋関数 `cursor_arrow_pixel(x, y)`）を `(ptr_last_x - 1, ptr_last_y - 1)`（hotspot `(1,1)`）に描く。
+  - 矢印ピクセルは premultiplied `0xAARRGGBB`（白塗り `0xffffffff`・輪郭 `0xff151515`・透明 `0`）で生成し、`ensure_fallback_cursor_tex()` が初回に専用キー（既存 surface id と衝突しない `0xFFFF000000000001`）で `render.upload_surface_texture` へ一度だけ登録して使い回す（毎フレームの `glTexImage2D` を避ける）。`draw_rect_tex` には `premul = true`・vflip なしで渡す。
+  - `ptr_last_x`・`ptr_last_y` は既存の `nested_on_ptr_motion`（nested／TTY 共通のポインタフック）で更新される。アクティブカーソルもフォールバックも、`ptr_last` を使うためポインタ移動に対してスプリング遅延なく即座に追従する。
+
+### 16.2 `xdg_activation_v1`（`c_shim/activation_shim.c`）
+
+- **XML とインターフェース名**: この環境の wayland-protocols staging XML（`xdg-activation-v1.xml`）を `protocols/` に vendored し、`THIRD_PARTY_NOTICES` に著作権表示（MIT、Aleix Pol Gonzalez / Carlos Garnacho）を追記した。本 XML の global インターフェース名は **`xdg_activation_v1`**（`z` 接頭辞なし）、トークンオブジェクト名は `xdg_activation_token_v1` であり、エラー enum は `XDG_ACTIVATION_TOKEN_V1_ERROR_ALREADY_USED` である。
+- **トークン生成と保存**:
+  - `get_activation_token` で `xdg_activation_token_v1` resource を作り、`user_data` に `Ts_Act_Token_State { srv, committed, ... }` を持たせる（`ts_server` への参照はここに持たせるため、グローバル変数に依存しない）。トークン resource の破棄デストラクタ `token_dtor` は user_data のみを解放する（トークン文字列のノードは解放しない）。
+  - `commit` は二重 `commit`・`commit` 後の `set_serial`／`set_app_id`／`set_surface` をすべて `XDG_ACTIVATION_TOKEN_V1_ERROR_ALREADY_USED` で拒否する。
+  - 初回 `commit` 時に `/dev/urandom` から 16 バイト（128 bit）を読み 32 文字の小文字 hex キーを生成する（`open` 失敗時のみ時刻ベース PRNG にフォールバック）。`srv->act_tokens` の先頭へ連結し、未消費トークンが `TS_ACT_MAX_TOKENS = 128` を超えたら最古のものを破棄してクライアントによる無制限メモリ消費を防ぐ。その後 `done(key)` を送信する。
+  - 仕様上、トークン文字列は `done` 送信後にクライアントがトークンオブジェクトを `destroy` しても有効である必要があるため、ノードの寿命はトークン resource ではなくサーバーのリスト管理とする。
+- **`activate` の検証とフォーカス昇格**:
+  - `activate(token, surface)` では、まず `token_list_take` でリストから該当ノードを取り出して **一度限り消費（unlink＋free）する**。
+  - 未知トークン・使用済みトークンはプロトコルエラーにせず `activation_ignored_total` を増やして無視する（DoS やフォーカス奪取を防ぐ）。
+  - 有効なトークンであっても `surface` がサーバー管理下の有効なサーフェスでない、または呼び出し元 `wl_client` の所有サーフェスでない場合は `ignored_total` を増やして無視する（他 client の窓を勝手に前面化できないようにする）。
+  - 成功時は `activation_accepted_total` を増やし、`on_surface_activate` コールバックを Odin に呼ぶ。Odin 側の `on_surface_activate_cb` は `w.is_toplevel && w.record.mapped` の場合のみ既存の `focus_window(id)` を呼ぶ（`app.focused_id` 更新・キーボードフォーカス送付 `ts_keyboard_set_focus`・枠線更新・configure 通知が一貫して走る）。
+
+### 16.3 セッションスクリプトとインストール整備
+
+- `assets/tessera-session`: 実行ファイル配置先の隣（または `PATH`）から `tessera` を探し、`XDG_SESSION_TYPE=wayland`・`XDG_SESSION_DESKTOP=tessera`・`XDG_CURRENT_DESKTOP=tessera`・`MOZ_ENABLE_WAYLAND=1`・`QT_QPA_PLATFORM=wayland` などを設定して `exec tessera --backend tty "$@"` を実行する bash ラッパー。
+- `scripts/install.sh`: `./build.sh` で生成した `build/tessera`（または `--build` 指定で先にビルド）と `assets/tessera-session` を `$DESTDIR$PREFIX/bin/`（初期値 `/usr/local/bin`）へ `install -Dm755` で配置し、`assets/tessera.desktop` の `Exec=` 行を `Exec=$PREFIX/bin/tessera-session` に書き換えて `$DESTDIR$SESSION_DATADIR/wayland-sessions/tessera.desktop`（初期値 `/usr/share`）へ 0644 で配置する。`PREFIX`・`DESTDIR`・`SESSION_DATADIR` でパッケージング用の差し替えが可能。
+- `.gitattributes` に `*.xml text eol=lf` と `tessera-session text eol=lf` を追加し、Windows 上の Git 経由で checkout しても XML・セッションスクリプトの改行コードが壊れないようにした。
+
+### 16.4 検証結果（M7）
+
+- **単体テスト（`odin test`）**: `src/wm`（15 件）・`src/config`（5 件）・`src/anim`（2 件）・`src/scene`（8 件、M7 のフォールバック矢印形状テスト 2 件を追加）すべて PASS（計 30 件）。
+- **M7 統合セルフテスト**: `./build/tessera --m7-test --socket ts-m7test`（終了コード 0、`[self-test] PASS`）。`tests/m7_client.c` を 3 モードで spawn し、約 100ms 周期のタイマーで状態遷移する。
+  - **カーソル表示と hotspot**: `cursor` モードの 400×300 窓（`m7-cursor`）の内部 `(140,140)` へ `nested_on_ptr_motion` で合成移動を送って `wl_pointer.enter` を発生させる。クライアントは 32×32 マゼンタ（`0xffff00ff`）のカーソル面（ローカル `x=16..19, y=8..11` のみシアン `0xff00ffff`）を作り、`set_cursor(..., hx=16, hy=8)` を送る。サーバー側で `cid != 0`・`hx=16`・`hy=8`・`ts_surface_role == 6`・テクスチャ 32×32 が確認でき、保存した `/tmp/m7_1_client_cursor.ppm` のスクリーン座標 `(140,140)` がシアン `(0,255,255)`・`(130,136)`（カーソル左端のマゼンタ部分）が `(255,0,255)` であることを読み取って検証した。PNG 化した目視確認でも正位置にカーソル面が載っていることを確認した。
+  - **role 変更拒否**: `roleerr` モードが `xdg_toplevel` 化・マッピング済みの 320×200 サーフェスに対して `set_cursor` を送り、プロトコルエラー（`wl_display_get_error != 0`）が発生することをクライアント側で確認（ログ `M7_ROLEERR_REJECTED`）。サーバーは落ちずテストを継続する。
+  - **NULL カーソルとフォールバック矢印**: クライアントが 5.5 秒後に `set_cursor(..., NULL, 0, 0)` を送ると `cursor_surface_id` が 0 に戻り、`cursor_set_count` が 2 回以上になる。保存した `/tmp/m7_2_fallback_cursor.ppm` で矢印の内部白塗り（`(ptr_x+1, ptr_y+4)` → `(255,255,255)`）と先端の黒輪郭（`(ptr_x, ptr_y)` → `(21,21,21)`）をピクセル検証し、PNG 目視でも白矢印へ切り替わっていることを確認した。
+  - **activation**: `act` モードの 2 つの toplevel（360×260、`m7-act-1`／`m7-act-2`）に対し、1 番目のサーフェス情報でトークンを取得 → token object を `destroy` → `activate(token, s2)` を実行。`s2` が `wl_keyboard.enter` を受けること（`M7_ACT_S2_FOCUSED`）と、同じトークンの再利用・未知トークンがともに無視されてフォーカスが `s2` に留まること（`M7_ACT_REUSE_IGNORED`・`M7_ACT_UNKNOWN_IGNORED`）をクライアントログで確認。サーバー側カウンタも `issued=1, accepted=1, ignored=2` かつ `app.focused_id` が act 窓（2 番目の窓）を指していることを検証して PASS した。
+- **インストーラ検証**: `bash -n`（構文チェック）に加え、`DESTDIR=/tmp/m7-install-stage PREFIX=/usr/local ./scripts/install.sh` で一時ディレクトリへ展開し、3 ファイルのパス・パーミッション・`tessera.desktop` の `Exec=/usr/local/bin/tessera-session` を確認した。
+- **回帰テスト（すべて PASS・終了コード 0）**: `--self-test --spawn-foot`（M2）・`--m3-test --config /tmp/tessera-m3-test.toml`（M3a）・`--m3b-test`（M3b 擬似 IM）・`--m3b-test --fcitx`（実 fcitx5+mozc）・`--m5-test`（M5）・`--m6-test`（M6 dmabuf）・`--m7-test`（M7）の 7 本すべて成功。
+
+### 16.5 M7 の制約・残課題
+
+- **ソフトウェアカーソルのみ**: KMS ハードウェアカーソルプレーンは使わず、GPU フレームバッファへのオーバーレイ描画のみ（描画遅延は 1 フレーム分、フレームレートに依存）。`buffer_scale` 2 以上や fractional scale のカーソルテクスチャには未対応（論理ピクセル 1:1 描画）。
+- **ポインタ入替時のカーソル**: ポインタが別 client の窓へ移った瞬間、その client がまだ `set_cursor` を呼んでいない間はフォールバック矢印が表示される（仕様通りの挙動だが、WM 側カーソル形状の使い分けは今後の課題）。
+- **activation トークンの有効期限・詳細照合**: トークンに時間ベースの失効期限がない（上限 128 件のリングで古いものから破棄）。`set_serial`・`set_surface`・`set_app_id` は記録のみで、`activate` 時には「有効なトークンを知っているか」「ターゲット surface が呼び出し元 client のものか」のみを検証する。
+- **TTY 実機での公開セッション検証は未実施**: `tessera-session` と `install.sh` は配置検証までであり、実機ディスプレイマネージャーからの起動・KMS 表示・`Ctrl+Alt+F*` VT 切替は実機 TTY 検証課題（§13.5）に含まれる。
