@@ -20,6 +20,11 @@ struct ts_xdg_surface {
     int32_t configure_w, configure_h;
     int32_t geo_x, geo_y, geo_w, geo_h;
     int has_geo;
+    /* M9: maximized / fullscreen / double-buffered size hints */
+    int maximized, fullscreen;
+    int32_t min_w, min_h, max_w, max_h;
+    int32_t pending_min_w, pending_min_h, pending_max_w, pending_max_h;
+    uint32_t last_configure_states;
 };
 
 typedef struct ts_surface_ctx {
@@ -68,6 +73,13 @@ typedef struct ts_surface_ctx {
 
     int32_t icon_dx, icon_dy;          /* DND icon relative offset (wl_surface.offset) */
     void *lock_ls_state;               /* session_lock_shim.c state while role == TS_ROLE_LOCK */
+    /* M9: fractional scale addon & presentation feedback lists */
+    int use_fractional_scale;
+    uint32_t frac_scale_120;
+    struct wl_resource *frac_scale_res;
+    struct wl_listener frac_scale_listener;
+    struct wl_list present_fbs;        /* feedback objects awaiting next commit (wl_list of ts_present_fb) */
+    struct wl_list present_inflight;   /* feedback objects attached to an unpresented commit */
     struct ts_server *server;
 } ts_surface_ctx;
 
@@ -185,6 +197,17 @@ struct ts_server {
     int dnd_completed_total, dnd_drop_total, dnd_cancelled_total;
     void (*on_dnd_change)(void *user, int active, uint64_t icon_surf_id);
     void *dnd_change_user;
+
+    /* M9: presentation-time, output/fractional scale, xdg window state */
+    int32_t output_scale;
+    uint32_t preferred_frac_120;
+    struct wl_global *g_presentation;
+    struct wl_global *g_frac_scale;
+    uint64_t present_seq;
+    int present_feedback_total, present_presented_total, present_discarded_total;
+    void (*on_xdg_state_cb)(void *user, uint64_t sid, int maximized, int fullscreen,
+                            int32_t min_w, int32_t min_h, int32_t max_w, int32_t max_h);
+    void *xdg_state_user;
 };
 
 ts_surface_ctx *ts_server_find_surface(ts_server *s, uint64_t surface_id);
@@ -283,3 +306,17 @@ void ts_session_lock_cleanup(ts_server *s);
 int ts_session_lock_on_surface_commit(ts_surface_ctx *sc);
 void ts_session_lock_after_commit(ts_surface_ctx *sc);
 void ts_session_lock_on_surface_destroyed(ts_surface_ctx *sc);
+
+/* M9 presentation_shim.c */
+void ts_server_send_presentation_sync_outputs(ts_server *s, struct wl_resource *fb_res);
+int ts_presentation_init(ts_server *s);
+void ts_presentation_on_commit(ts_surface_ctx *sc, int has_buffer);
+void ts_presentation_after_present(ts_server *s);
+void ts_presentation_on_surface_destroyed(ts_surface_ctx *sc);
+
+/* M9 scale_shim.c */
+int ts_scale_init(ts_server *s);
+void ts_scale_on_surface_destroyed(ts_surface_ctx *sc);
+
+/* M9 xdg_shim.c internal hook */
+void ts_xdg_emit_state_cb(ts_surface_ctx *sc);

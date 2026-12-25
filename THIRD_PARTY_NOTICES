@@ -40,6 +40,12 @@ compositors (such as LieraOS/odin-compositor or niri) is copied or translated.
    - protocols/ext-session-lock-v1.xml (ext_session_lock_manager_v1 / ext_session_lock_v1 / ext_session_lock_surface_v1)
      License: MIT (license text is in the XML <copyright> element)
      Copyright (C) 2021 Isaac Freund
+   - protocols/presentation-time.xml (wp_presentation / wp_presentation_feedback)
+     License: MIT (license text is in the XML <copyright> element)
+     Copyright © 2013-2014 Collabora, Ltd.
+   - protocols/fractional-scale-v1.xml (wp_fractional_scale_manager_v1 / wp_fractional_scale_v1)
+     License: MIT (license text is in the XML <copyright> element)
+     Copyright © 2022 Kenny Levinsen
    - protocols/virtual-keyboard-unstable-v1.xml (zwp_virtual_keyboard_v1)
      License: MIT (license text and copyright list are in the XML <copyright> element)
      Copyright © 2008-2011 Kristian Høgsberg

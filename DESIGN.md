@@ -1,6 +1,6 @@
 # Waylandコンポジター 設計仕様書（開発版 v0.12）
 
-> **現在の版（v0.12）**: M8 として `ext_session_lock_v1` v1（セッションロック、ロール 7、ロック面隔離・`locked` 提示後のみ有効なロック・`unlock_and_destroy` のみで解除・ロッククライアント死亡時のロック維持と takeover）と `wl_data_device` ドラッグ＆ドロップ（v3 action ネゴシエーション、`used` ソース拒否、アイコン role 8 追従、`leave`/`enter`/`drop`/`finish`/`cancelled` 遷移）を実装し、公開用貢献規程 `CONTRIBUTING.md` を整備した。`--m8-test` で DND のロールエラー／ソース再利用拒否・アイコン描画・ドロップ完了と、ロック画面ピクセル・ロック面キー入力による解除・ロック解除後の通常窓復帰・ロックプロトコルエラー 2 種を検証済み。詳細は §17 に記載。
+> **現在の版（v0.13）**: M9 として `wp_presentation`（`presentation-time` v2、`clock_id=CLOCK_MONOTONIC`、`feedback` の `sync_output`／`presented`／`discarded` ライフサイクル）、HiDPI 対応（整数 `buffer_scale` のバッファを原寸テクスチャ化して描画矩形で論理サイズへ縮小する GPU 経路、および `wp_fractional_scale_v1` の `preferred_scale` に基づく 120 分率論理サイズ算出）、`xdg-shell` の最大化／フルスクリーン状態（排他的な state 遷移、`MAXIMIZED`／`FULLSCREEN` configure states と `TILED_*` の切替、層別の描画順とポインタ振り分け）と `set_min_size`／`set_max_size` の double-buffer 検証・WM クランプを実装した。`--m9-test` によるプロトコル・ピクセル・スクリーンショット検証と既存全回帰の PASS を確認済み。詳細は §18 に記載。
 
 > **進捗メモ（v0.11）**: M7 としてサーバーサイドカーソル（`wl_pointer.set_cursor` の role 検証・cursor ロール 6・hotspot 反映・NULL 時の内蔵フォールバック矢印描画）と `xdg_activation_v1` v1（使い捨てランダムトークンによるフォーカス昇格）を実装した。あわせて TTY 起動ラッパー `assets/tessera-session` とインストーラ `scripts/install.sh`（`/usr/share/wayland-sessions/tessera.desktop` 配置）を整備し、`--m7-test` でカーソル画像・role 変更プロトコルエラー・トークン使い回し拒否を自動検証した。詳細は §16 に記載。
 
@@ -834,3 +834,61 @@ M3 を一度に実装すると検証対象が大きくなりすぎるため、�
 - **DND のデータ転送・MIME 処理の深い検証は未実施**: 本マイルストーンでは `enter`・`accept`・`set_actions`・`motion`・`leave`・`drop`・`offer.finish`・`dnd_finished`・`cancelled` のプロトコル遷移と icon 描画を検証しており、ターゲットが `wl_data_offer.receive(mime, fd)` で要求した実データ（テキスト本文）のパイプ経由の読み書き・ソース側 `send` ハンドラの実装完了確認まではセルフテストに含めていない（`data_shim.c` の `offer_receive` は既存のソース送信手続きに委譲する）。`wl_data_device.start_drag` に渡される `serial` の厳密な直近イベント照合（`wl_display_get_serial` ベースの有効期限検査）も未実装で、権威ある serial がない場合の扱いは今後の課題。
 - **DND のタッチ・キーボード起因のドラッグ、ドラッグ中のポインタカーソル形状の指定**: マウス（左ボタン）ベースの DND のみを想定しており、タッチによるドラッグ（`wl_touch`）や `wl_data_offer` の preferred action が `ASK` のときのモーダル選択 UI は未実装。DND 中は通常のポインタカーソル画像のクライアント更新を抑制してコンポジターのカーソルとアイコンだけを表示している。
 - **実機 TTY でのロック・DND**: WSLg（nested バックエンド＋ソフトウェア GL）での検証のみ実施しており、実機 DRM/KMS・libinput 環境での画面ロックと物理キーボードによる解除は実機検証課題に残る。
+
+## 18. M9 実装の設計記録（`wp_presentation-time`・HiDPI／fractional-scale・`xdg-shell` 状態とサイズ制約）
+
+### 18.1 `wp_presentation`（presentation-time v2）
+
+- **プロトコル定義**: `protocols/presentation-time.xml`（Collabora, MIT）を同梱し、`wayland-scanner` で server-header / private-code / client-header を生成する。公開 global はバージョン **2**（`ts_presentation_init`）。
+- **バインドと `clock_id`**: クライアントが `wp_presentation` をバインドした直後に `wp_presentation_send_clock_id(r, CLOCK_MONOTONIC)` を送る。したがってクライアント側は `wl_registry_bind` 直後（`roundtrip` の前）にリスナーを登録する必要がある（テストクライアントの `reg_global` 内で登録している）。
+- **`feedback` と surface ごとのキュー**: `feedback(surface, callback_id)` では `surface` がリクエスト元クライアント自身の `wl_surface` であり `ts_server_find_surface_by_wl` で解決できることを検証する。生成した `wp_presentation_feedback` リソースにはクライアントからのリクエストが 0 個のため `wl_resource_set_implementation(fr, NULL, fb, fb_dtor)` で実装し、サーフェスごとの `sc->present_fbs` リストへ挿入する。`present_fbs`・`present_inflight` は surface 作成時に `wl_list_init` で初期化する。
+- **コミットと提示後の扱い**:
+  - 通常の `wl_surface` および plain ロール（IME・カーソル・ロック・DND アイコン）の commit 経路で `ts_presentation_on_commit(sc, has_buf)` を呼ぶ。`has_buf == 0`（NULL バッファ・非表示コミット）の場合はその commit で表示される内容が存在しないため `present_fbs` と `present_inflight` の両方に対して `discarded` を送って破棄する。
+  - 新しい非 NULL バッファのコミットが来たとき、`present_inflight` に残っている未提示フィードバックは次のフレーム提示に間に合わなかったものとみなして `discarded` を送る（陳腐化）。その後 `present_fbs` を `present_inflight` へ移す。`ts_xdg_on_surface_commit` が初期 configure 待ちとしてバッファを保留した commit では `ts_presentation_on_commit` を通さない。
+  - `ts_server_complete_frame_callbacks`（スワップ完了後のフレーム完了処理、`ts_session_lock_after_present` の直後）から `ts_presentation_after_present` を呼ぶ。`CLOCK_MONOTONIC` の現在時刻を `clock_gettime` で取得し、`sec_hi/sec_lo`・`nsec`・`refresh_ns=16666666`・`s->present_seq` の 64 ビット連番・`WP_PRESENTATION_FEEDBACK_KIND_VSYNC` を付けて `presented` を送信し、`wl_resource_destroy` で破棄する（`fb_dtor` がリストからの unlink と `free(fb)` を担当）。
+  - `sync_output`: `ts_server_send_presentation_sync_outputs(s, fb_res)` が `s->output_resources`（サーバーが公開する各 `wl_output`）を走査し、フィードバック対象リソースと同じ `wl_client` に属する出力リソースへ `wp_presentation_feedback_send_sync_output` を送る。サーフェス破棄時（`ts_presentation_on_surface_destroyed`）には保留・送信中の両リストを `discarded` で片付ける。
+
+### 18.2 HiDPI（整数 `buffer_scale`）と `wp_fractional_scale_v1`
+
+- **高解像度テクスチャ化（CPU 間引きの廃止）**: 従来 `ts_surface_copy_shm_pixels` は `current_scale > 1` のときに `scale` ピクセルごとに 1 ピクセルをサンプリングして論理サイズの小さなバッファを作っており、2x バッファの半分のテクセル情報（奇数行・奇数列）が失われていた。M9 では CPU 側で間引かず、`wl_shm_buffer` の全行・全幅（原寸 `w×h`）を `out_pixels` へコピーして `out_w=w, out_h=h` を返し、Odin 側はその原寸を GPU テクスチャ（`w.tex_w`・`w.tex_h`）にアップロードする。`ts_surface_copy_dmabuf_pixels` のフォールバック経路も同様に原寸コピーへ統一した。
+  - 論理サイズは従来どおり `surface_handle_attach` で計算した `current_w/h`（整数 `buffer_scale > 1` のときは `w/scale, h/scale`、`scale` で割り切れない場合は `WL_SURFACE_ERROR_INVALID_SIZE`）を使うため、`on_surface_committed` が `w.record.width/height` に受け取る値は変わらない。
+  - Odin の描画では `draw_toplevel_item` が表示矩形 `rc` と論理幅 `w.record.width` から `zoom_k` を求めてテクスチャ全体を矩形へマッピングする。これに合わせてサブサーフェス追従関数 `draw_subsurfaces_mapped` も `root.tex_w`（バッファ原寸）ではなく `root.record.width/height`（論理サイズ）と `sub.record.width/height` を基準にスケーリングするよう変更し、2x ルートの子サブサーフェス位置が 2 倍のズレになることを防いだ。
+- **`wp_fractional_scale_v1`**:
+  - `protocols/fractional-scale-v1.xml`（Copyright © 2022 Kenny Levinsen、MIT）を同梱。`ts_scale_init` で `wp_fractional_scale_manager_v1` v1 global を公開し、サーバー既定の `s->preferred_frac_120`（起動時 `120`、テストでは `ts_server_set_output_scale(s, 1, 180)` で `180` に設定）を `get_fractional_scale` 時に `wp_fractional_scale_v1_send_preferred_scale` で送る。
+  - 検証: `surface` がバインド元 `wl_client` の所有であること、既に `sc->frac_scale_res` が存在しないこと（存在する場合は `WP_FRACTIONAL_SCALE_MANAGER_V1_ERROR_FRACTIONAL_SCALE_EXISTS` を post）を確認する。`wp_fractional_scale_v1` 自身の `destroy` と `wl_surface` 破棄の双方でリスナー・後始末関数 `ts_scale_on_surface_destroyed` が参照を解放し `use_fractional_scale` をクリアする。
+  - **論理サイズ算出**: クライアントは fractional scale 使用時に `wl_surface.set_buffer_scale` を 1 のままにして `preferred_scale / 120` 倍の物理サイズのバッファを attach する仕様のため、`surface_handle_attach` では `scale <= 1` かつ `use_fractional_scale` が有効で `frac_scale_120 != 120` のとき、丸め式 `lw = round(w * 120 / frac_scale_120)`（四捨五入、1 以上かつ `TESSERA_MAX_SURFACE_DIM` 以下）で `pending_w/h` を計算する。整数 `buffer_scale > 1` が指定された場合は整数スケール側を優先する。
+
+### 18.3 `xdg-shell` の最大化・フルスクリーンと min/max サイズ制約
+
+- **min/max の double-buffer 化と検証**:
+  - 従来 no-op だった `tl_set_min_size` / `tl_set_max_size` に実装を入れ、`xds->pending_min_w/h`・`pending_max_w/h` に保存する（0 はその次元の制約なしを表す）。
+  - リクエスト時点で即座に検査し、負値または既存の pending 値と矛盾する組（`min != 0` かつ `min > pending_max`、あるいは `max != 0` かつ `max < pending_min`）があれば `wl_resource_post_error(r, XDG_TOPLEVEL_ERROR_INVALID_SIZE, ...)` を post する。
+  - `wl_surface.commit` では `ts_xdg_on_surface_commit` の先頭で `apply_double_buffered_hints` を実行し、`pending_min/max` を `min_w/min_h/max_w/max_h` へ確定する。値が変わっていた場合のみ `ts_xdg_emit_state_cb` 経由で Odin の `on_xdg_state_cb` へ `(maximized, fullscreen, min_w, min_h, max_w, max_h)` を通知する（初期 configure 発行前の保留経路でも確定される）。
+  - Odin 側では `Window_Item` に `min_w/h, max_w/h` を保持し、`set_spring_targets_for_all` でタイル（または最大化）目標サイズへ `scene.size_hints_clamp` を適用する。`min > max` や負値の拒否・double-buffer コミットの純粋モデルは `src/scene/presentation_scale_policy.odin` に実装し単体テストで網羅する。
+- **最大化・フルスクリーンの状態遷移と `configure`**:
+  - `xdg_toplevel` のリクエストハンドラは状態を書き換える際に相互排他にする：`set_maximized` は `maximized=1, fullscreen=0`、`set_fullscreen` は `fullscreen=1, maximized=0`（`output` 引数が NULL でない場合はクライアント所有かつ `wl_output` インターフェースであることを確認）、`unset_maximized` / `unset_fullscreen` は該当フラグのみクリアする。
+  - 状態変更時は `notify_state_and_fallback_cfg` がまず Odin の状態コールバック `ts_xdg_emit_state_cb` を呼ぶ。Odin の `on_xdg_state_cb` はフラグ・サイズヒントを `Window_Item` に反映し、矩形や `configure` が必要になるよう `last_cfg_w/h` をリセットして `apply_layout()` を実行する。コールバック内で `ts_xdg_send_toplevel_configure` が送られなかった場合（例：未マップ窓）は C 側フォールバックが `out_w×out_h`（最大化・フルスクリーン時）または現在サイズ（解除時）で `configure` を送る。未マップ・マップ済みのいずれでもクライアントがサイズと states を受け取れるようにしている。
+  - `ts_xdg_send_toplevel_configure` の states 配列を状態対応に変更：`fullscreen` なら `FULLSCREEN` のみ、`maximized` なら `MAXIMIZED` のみ、通常窓のみ `TILED_LEFT/RIGHT/TOP/BOTTOM` を積み、フォーカス時に `ACTIVATED` を追加する。従来 `MAXIMIZED` と `TILED_*` が混在しないよう配慮していたが、フルスクリーンで `TILED_*` を送っていた不整合を解消した。加えて未 ack `configure` の再送抑制条件に `state_mask` を含めることで、サイズが同じでも最大化／フルスクリーンへの状態変化時に `configure` が省略されないようにした。
+  - **層別の描画順とヒットテスト**: `scene.toplevel_draw_tier` の優先度（通常非フォーカス=0、最大化非フォーカス=1、通常フォーカス=2、最大化フォーカス=3、フルスクリーン=4）に従い、通常・最大化窓を 4 パスで描き、`FULLSCREEN` 窓は `layer TOP`／`OVERLAY` のパネル層の後・ポップアップ層の前に全画面枠線なしで描く。フルスクリーン時はオープンフェードの縮小も無効にする。ポインタの `ptr_hit_test` でもポップアップの下・`TOP` パネルの上にフルスクリーン窓を置く。解除時（`unset_fullscreen`・`unset_maximized`）は `TILED_*` を含む states とタイル矩形での `configure` に戻る。
+
+### 18.4 ビルド・著作権表記の変更
+
+- `build.sh`：`presentation-time.xml`・`fractional-scale-v1.xml` の存在チェック、server-header / private-code / client-header の scanner 呼出し、`presentation_shim.c`・`scale_shim.c` と生成 protocol C の `libshim.a` 追加、`tests/m9_client.c` の `build/m9_client` ビルドブロック（`[2h/3]`）を追加。
+- `THIRD_PARTY_NOTICES`：vendored な `protocols/presentation-time.xml`（Copyright © 2013-2014 Collabora, Ltd.、MIT）と `protocols/fractional-scale-v1.xml`（Copyright © 2022 Kenny Levinsen、MIT）の項目を追記した。
+
+### 18.5 M9 の検証結果
+
+- **単体テスト（4 パッケージすべて rc=0・PASS、計 37 件）**: `src/wm`（15 件）・`src/config`（5 件）・`src/anim`（2 件）・`src/scene`（15 件、既存 10 件＋ M9 の `presentation_scale_policy_test.odin` 5 件：時刻妥当性・120 分率丸め・min/max double-buffer と不正値拒否・クランプ・最大化／フルスクリーン遷移と描画優先度）がすべて成功。
+- **M9 統合テスト（`./build/tessera --socket ts-m9 --m9-test`、終了コード 0・`[self-test] PASS`）**:
+  - **presentation-time**: `clock_id=1`（`CLOCK_MONOTONIC`）を受信し、フィードバック 4 件に対して `presented=2`・`discarded=2`（置き換えられた未提示 commit と NULL バッファ commit が正しく破棄される）となり、`presented` の `nsec < 1e9`・`refresh_ns != 0`・`VSYNC` フラグ・`seq` の単調増加・`sync_output` が各々検証された。
+  - **整数 HiDPI 2x**: `buffer_scale=2` で論理 `300×300`（テクスチャ `600×600`）の窓がマップされ、`/tmp/m9_1_hidpi_scale2.ppm` で 1 物理ピクセルの赤線（青背景中の赤系ピクセル検出＝CPU 間引きで消えないことの証明）・黄色マーカー・青背景の3点が一致した。PNG 化して左寄りの細い赤線と黄色四角がシャープに描かれていることを目視確認した。
+  - **fractional scale 1.5x**: `preferred_scale=180` を受信し、物理 `600×450` バッファの論理サイズが `400×300` として計算されてテクスチャ `600×450` が読み込まれ、`/tmp/m9_2_fractional.ppm` で全面マゼンタ系 `(210,40,210)` をピクセルと PNG 目視の両方で確認した。`fracdup` は `wp_fractional_scale_manager_v1` のエラーコード 0（`fractional_scale_exists`）で切断された。
+  - **min/max ヒント・最大化・フルスクリーン**: `min=400x300 max=1000x900` が `wl_surface.commit` で確定して Odin に通知され、`set_maximized` 後に `MAXIMIZED` state（`max=1 full=0 tiled=0`）で `max_w` ヒントによるクランプを反映した `1000×720` の矩形とシアン画素が `/tmp/m9_3_maximized.ppm` で得られた（右側 280px に背景が見え、PNG でも確認）。`set_fullscreen` 後は `FULLSCREEN` state（`max=0 full=1 tiled=0`）と `1280×720` 全面でピンク `(230,40,170)` が4隅を含めて一致し（`/tmp/m9_4_fullscreen.ppm`）、`unset_fullscreen` と `set_maximized` → `unset_maximized` で `TILED_*` 状態とフラグ解除が復帰した。`badsize` は `xdg_toplevel` のエラーコード 2（`invalid_size`）で切断された。
+- **回帰テスト（8 本すべて PASS・終了コード 0）**: `--m8-test`・`--m7-test`・`--self-test --spawn-foot`・`--m3-test --config /tmp/tessera-m3-test.toml`・`--m3b-test`・`--m3b-test --fcitx`（実 fcitx5+mozc）・`--m5-test`・`--m6-test` がすべて PASS した。
+
+### 18.6 M9 の制約・残課題
+
+- **`presented` の時刻とリフレッシュ周期の近似**: `refresh_ns` は現状 `16666666`（60 Hz 固定、`wl_output` の `60000` mHz 広告に合わせた値）を返しており、`presented` の時刻も `clock_gettime(CLOCK_MONOTONIC)` のフレーム完了処理時刻である。nested（親 Wayland 表面のフレーム完了イベント）や物理 DRM page-flip の正確なハードウェア提示タイムスタンプ・リフレッシュ周期との同期、および `wp_presentation_feedback` に対する映像フレーム間隔の厳密計測は未実装。提示実績の確保のため、`ts_presentation_on_commit` では `has_buf` が真のバッファコミットのみを `present_inflight` へ移している。
+- **スケールと出力の統合が手動 API 依存**: `ts_server_set_output_scale(s, output_scale_int, preferred_frac_120)` は C API として `wl_output` の `scale` イベント再送には対応するが、M9 の既定起動では `output_scale=1` のままであり、設定ファイル `[display]` 等からの自動配線やモニターごとの `preferred_frac_120` 切替（`wl_output` エンター／リーブ連動の per-output scale）は未実装。整数 `buffer_scale` と `fractional_scale` が同時に使われる非標準的な組合せでは整数 `buffer_scale` を優先する。
+- **単一出力・DND / サイズヒントの残課題**: `set_fullscreen(output)` は `output` の所有権・インターフェース検証のみを行い、複数モニター間での指定出力切替は単一出力モデル上無視される。`set_min_size` / `set_max_size` はタイルと最大化の目標サイズにはクランプとして効くが、マウスによるインタラクティブリサイズ（`tl_resize`）へのエッジ移動量クランプ、`xdg_toplevel` の `set_minimized`（最小化状態のタスクバー管理）、WM ショートカットからの最大化／フルスクリーン切り替えバインドはまだ実装していない。
+- **実機 TTY・実モニターでの HiDPI 検証**: 本マイルストーンの検証は WSLg nested（1280×720・ソフトウェア GLES3）で行っており、4K/Retina パネルや可変リフレッシュレート（VRR）環境の実機 DRM 出力における sharpness・負荷・表示品質は未測定である。

@@ -62,6 +62,11 @@ Window_Item :: struct {
     open_init:    bool,
     last_cfg_w:   i32,
     last_cfg_h:   i32,
+
+    // M9: xdg_toplevel state and size hints (from double-buffered xdg_shim state)
+    is_maximized:  bool,
+    is_fullscreen: bool,
+    min_w, min_h, max_w, max_h: i32,
 }
 
 App :: struct {
@@ -125,6 +130,7 @@ App :: struct {
     m6_test:        bool,
     m7_test:        bool,
     m8_test:        bool,
+    m9_test:        bool,
     session_locked: bool,
     lock_focus_id:  u64,
     saved_focus_before_lock: u64,
@@ -240,19 +246,31 @@ set_spring_targets_for_all :: proc() {
     for i in 0..<n {
         w := find_item(ids[i])
         if w == nil do continue
-        target_w := i32(rects[i].w + 0.5)
-        target_h := i32(rects[i].h + 0.5)
+        tr := rects[i]
+        if w.is_fullscreen {
+            tr = wm.Rect{0, 0, f32(app.out_w), f32(app.out_h)}
+        } else if w.is_maximized {
+            tr = usable_screen_rect()
+        }
+        tw := i32(tr.w + 0.5)
+        th := i32(tr.h + 0.5)
+        if !w.is_fullscreen {
+            cw, ch := scene.size_hints_clamp(tw, th, scene.Size_Hints{min_w = w.min_w, min_h = w.min_h, max_w = w.max_w, max_h = w.max_h})
+            tw, th = cw, ch
+        }
+        target_w := tw
+        target_h := th
 
-        w.spring_x.target = rects[i].x
-        w.spring_y.target = rects[i].y
-        w.spring_w.target = rects[i].w
-        w.spring_h.target = rects[i].h
+        w.spring_x.target = tr.x
+        w.spring_y.target = tr.y
+        w.spring_w.target = f32(tw)
+        w.spring_h.target = f32(th)
         if !w.spring_init {
             // Newly mapped windows start at their logical position (no fly-in from 0,0).
-            w.spring_x = anim.make_spring(rects[i].x, app.cfg.pos_stiffness, app.cfg.pos_damping)
-            w.spring_y = anim.make_spring(rects[i].y, app.cfg.pos_stiffness, app.cfg.pos_damping)
-            w.spring_w = anim.make_spring(rects[i].w, app.cfg.size_stiffness, app.cfg.size_damping)
-            w.spring_h = anim.make_spring(rects[i].h, app.cfg.size_stiffness, app.cfg.size_damping)
+            w.spring_x = anim.make_spring(tr.x, app.cfg.pos_stiffness, app.cfg.pos_damping)
+            w.spring_y = anim.make_spring(tr.y, app.cfg.pos_stiffness, app.cfg.pos_damping)
+            w.spring_w = anim.make_spring(f32(tw), app.cfg.size_stiffness, app.cfg.size_damping)
+            w.spring_h = anim.make_spring(f32(th), app.cfg.size_stiffness, app.cfg.size_damping)
             w.spring_init = true
         }
         if !w.open_init {
@@ -1203,6 +1221,71 @@ visual_screen_rect :: proc(w: ^Window_Item) -> wm.Rect {
     return wm.Rect{sx, sy, sw, sh}
 }
 
+draw_toplevel_item :: proc(w: ^Window_Item, r: ^render.Renderer, mbr, mbg, mbb, blur_px: f32) {
+    if w == nil do return
+    focused := (w.id == app.focused_id)
+    rc := visual_screen_rect(w)
+    if rc.w < 1 || rc.h < 1 do return
+    lw := f32(w.record.width)
+    if lw < 1 do lw = f32(w.tex_w)
+    zoom_k := rc.w / max(lw, 1.0)
+    if app.mode == .Overview do zoom_k = rc.w / max(1.0, window_screen_rect(w).w)
+
+    alpha: f32 = 1.0
+    scale_k: f32 = 1.0
+    if app.cfg.fx_enabled && app.cfg.open_fade && w.open_init && !w.is_fullscreen {
+        t := min(max(w.open_spring.x, 0.0), 1.0)
+        alpha = 0.25 + 0.75 * t
+        scale_k = 0.94 + 0.06 * t
+    }
+    if app.mode == .Overview && !focused do alpha *= 0.72
+
+    body_x := rc.x + rc.w * (1.0 - scale_k) * 0.5
+    body_y := rc.y + rc.h * (1.0 - scale_k) * 0.5
+    body_w := rc.w * scale_k
+    body_h := rc.h * scale_k
+
+    b: f32 = 0.0
+    if !w.is_fullscreen {
+        b = 1.0
+        if focused {
+            b = f32(app.cfg.border_width)
+            if app.mode != .Normal do b = f32(app.cfg.border_width + 2)
+        }
+    }
+    br, bg, bb: f32
+    if focused {
+        br, bg, bb = mbr, mbg, mbb
+    } else {
+        br, bg, bb = 0.20, 0.22, 0.28
+    }
+    bx := body_x - b * zoom_k
+    by := body_y - b * zoom_k
+    bw := body_w + 2 * b * zoom_k
+    bh := body_h + 2 * b * zoom_k
+    render.draw_rect(r, app.out_w, app.out_h, bx, by, bw, bh, 1.0, true, br, bg, bb, 1.0, false, 0, 0, 1, 1)
+
+    drawn_2pass := false
+    if app.cfg.fx_enabled && w.tex_w > 0 && w.tex_h > 0 {
+        if render.begin_surface_offscreen(r, w.id, w.tex_w, w.tex_h) {
+            render.draw_rect_tex(r, w.tex_w, w.tex_h, 0, 0, f32(w.tex_w), f32(w.tex_h), 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, v1_of(w.tex_vflip), 1.0, v2_of(w.tex_vflip), w.tex_id)
+            draw_subsurfaces_mapped(w, 0, 0, f32(w.tex_w), f32(w.tex_h), w.tex_w, w.tex_h)
+            render.end_surface_offscreen(r, app.out_w, app.out_h)
+            render.blit_surface_fbo(r, app.out_w, app.out_h, w.id, body_x, body_y, body_w, body_h,
+                                    alpha, app.cfg.corner_radius * zoom_k, blur_px, f32(w.tex_w), f32(w.tex_h))
+            drawn_2pass = true
+            app.fx_draws_last_frame += 1
+        } else {
+            render.end_surface_offscreen(r, app.out_w, app.out_h)
+        }
+    }
+    if !drawn_2pass {
+        render.draw_rect_tex(r, app.out_w, app.out_h, body_x, body_y, body_w, body_h, alpha, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, v1_of(w.tex_vflip), 1.0, v2_of(w.tex_vflip), w.tex_id)
+        draw_subsurfaces_mapped(w, body_x, body_y, body_w, body_h, app.out_w, app.out_h)
+        app.direct_draws_last_frame += 1
+    }
+}
+
 // Hit test in world space: converts screen pointer through inverse camera transform.
 ptr_hit_test_cam :: proc(x, y: i32) -> u64 {
     wx, wy := scene.screen_to_world_pt(app.cam, f32(x), f32(y))
@@ -1381,11 +1464,14 @@ draw_subsurfaces_for :: proc(root_id: u64) {
 // stay attached to the window texture during resize springs, open-fade scale, and Overview zoom.
 draw_subsurfaces_mapped :: proc(root: ^Window_Item, dx, dy, dw, dh: f32, out_w, out_h: i32) {
     if root == nil do return
-    base_w := f32(root.tex_w)
-    if base_w < 1 do base_w = f32(root.record.width)
+    base_w := f32(root.record.width)
+    if base_w < 1 do base_w = f32(root.tex_w)
     if base_w < 1 do base_w = 1
+    base_h := f32(root.record.height)
+    if base_h < 1 do base_h = f32(root.tex_h)
+    if base_h < 1 do base_h = 1
     sx_scale := dw / base_w
-    sy_scale := base_w > 0 ? (dh / max(f32(root.tex_h), 1)) : sx_scale
+    sy_scale := dh / base_h
 
     ids: [256]u64
     n := int(shim.ts_subsurface_collect_order(app.server, &ids[0], c.int(len(ids))))
@@ -1409,8 +1495,12 @@ draw_subsurfaces_mapped :: proc(root: ^Window_Item, dx, dy, dw, dh: f32, out_w, 
             }
             if !ok_root do continue
             // Skip subsurfaces completely outside root bounds (libdecor outer shadow / borders)
-            sw := f32(sub.tex_w) * sx_scale
-            sh := f32(sub.tex_h) * sy_scale
+            sub_lw := f32(sub.record.width)
+            if sub_lw < 1 do sub_lw = f32(sub.tex_w)
+            sub_lh := f32(sub.record.height)
+            if sub_lh < 1 do sub_lh = f32(sub.tex_h)
+            sw := sub_lw * sx_scale
+            sh := sub_lh * sy_scale
             lx := dx + ox * sx_scale
             ly := dy + oy * sy_scale
             if lx + sw <= dx || lx >= dx + dw || ly + sh <= dy || ly >= dy + dh do continue
@@ -1443,6 +1533,17 @@ ptr_hit_test :: proc(sx_in, sy_in: i32) -> u64 {
             return w.id
         }
     }
+    // 1b) Fullscreen toplevels cover panels and tiled windows (still below popups)
+    best_fs: u64 = 0
+    for i in 0..<app.win_count {
+        w := &app.windows[i]
+        if !w.is_fullscreen || !wm.window_mapped(w.record) || w.is_popup do continue
+        r := window_screen_rect(w)
+        if f32(sx_in) >= r.x && f32(sx_in) <= r.x + r.w && f32(sy_in) >= r.y && f32(sy_in) <= r.y + r.h {
+            best_fs = w.id
+        }
+    }
+    if best_fs != 0 do return best_fs
     // 2) Top/overlay layer surfaces above tiled windows (screen-fixed)
     best_top_layer: u64 = 0
     for i in 0..<app.win_count {
@@ -1655,76 +1756,21 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
         render.draw_rect_tex(r, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, v1_of(w.tex_vflip), 1.0, v2_of(w.tex_vflip), w.tex_id)
     }
 
-    // 1) Tiled toplevels: non-focused first, focused last (Monocle safe)
+    // 1) Tiled / maximized toplevels by tier: non-focused tiled, non-focused maximized,
+    //    focused tiled, focused maximized. Fullscreen is drawn after layer surfaces below.
     mbr, mbg, mbb := mode_accent_color()
     blur_px: f32 = 0
     if app.cfg.fx_enabled && app.cfg.fx_blur do blur_px = app.cfg.blur_strength
     app.fx_draws_last_frame = 0
     app.direct_draws_last_frame = 0
 
-    for pass in 0..<2 {
+    for pass in 0..<4 {
         for k in 0..<app.win_count {
             w := &app.windows[k]
-            if !wm.window_mapped(w.record) || w.is_popup || !w.tex_uploaded || w.tex_id == 0 do continue
+            if !wm.window_mapped(w.record) || w.is_popup || w.is_fullscreen || !w.tex_uploaded || w.tex_id == 0 do continue
             focused := (w.id == app.focused_id)
-            if (pass == 1) != focused do continue
-
-            rc := visual_screen_rect(w)
-            if rc.w < 1 || rc.h < 1 do continue
-            zoom_k := rc.w / max(f32(w.tex_w), 1.0)
-            if app.mode == .Overview do zoom_k = rc.w / max(1.0, window_screen_rect(w).w)
-
-            alpha: f32 = 1.0
-            scale_k: f32 = 1.0
-            if app.cfg.fx_enabled && app.cfg.open_fade && w.open_init {
-                t := min(max(w.open_spring.x, 0.0), 1.0)
-                alpha = 0.25 + 0.75 * t
-                scale_k = 0.94 + 0.06 * t
-            }
-            // Non-selected windows dim slightly in Overview to emphasize selection
-            if app.mode == .Overview && !focused do alpha *= 0.72
-
-            body_x := rc.x + rc.w * (1.0 - scale_k) * 0.5
-            body_y := rc.y + rc.h * (1.0 - scale_k) * 0.5
-            body_w := rc.w * scale_k
-            body_h := rc.h * scale_k
-
-            b: f32 = 1.0
-            if focused {
-                b = f32(app.cfg.border_width)
-                if app.mode != .Normal do b = f32(app.cfg.border_width + 2)
-            }
-            br, bg, bb: f32
-            if focused {
-                br, bg, bb = mbr, mbg, mbb
-            } else {
-                br, bg, bb = 0.20, 0.22, 0.28
-            }
-            bx := body_x - b * zoom_k
-            by := body_y - b * zoom_k
-            bw := body_w + 2 * b * zoom_k
-            bh := body_h + 2 * b * zoom_k
-            render.draw_rect(r, app.out_w, app.out_h, bx, by, bw, bh, 1.0, true, br, bg, bb, 1.0, false, 0, 0, 1, 1)
-
-            drawn_2pass := false
-            if app.cfg.fx_enabled && w.tex_w > 0 && w.tex_h > 0 {
-                if render.begin_surface_offscreen(r, w.id, w.tex_w, w.tex_h) {
-                    render.draw_rect_tex(r, w.tex_w, w.tex_h, 0, 0, f32(w.tex_w), f32(w.tex_h), 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, v1_of(w.tex_vflip), 1.0, v2_of(w.tex_vflip), w.tex_id)
-                    draw_subsurfaces_mapped(w, 0, 0, f32(w.tex_w), f32(w.tex_h), w.tex_w, w.tex_h)
-                    render.end_surface_offscreen(r, app.out_w, app.out_h)
-                    render.blit_surface_fbo(r, app.out_w, app.out_h, w.id, body_x, body_y, body_w, body_h,
-                                            alpha, app.cfg.corner_radius * zoom_k, blur_px, f32(w.tex_w), f32(w.tex_h))
-                    drawn_2pass = true
-                    app.fx_draws_last_frame += 1
-                } else {
-                    render.end_surface_offscreen(r, app.out_w, app.out_h)
-                }
-            }
-            if !drawn_2pass {
-                render.draw_rect_tex(r, app.out_w, app.out_h, body_x, body_y, body_w, body_h, alpha, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, v1_of(w.tex_vflip), 1.0, v2_of(w.tex_vflip), w.tex_id)
-                draw_subsurfaces_mapped(w, body_x, body_y, body_w, body_h, app.out_w, app.out_h)
-                app.direct_draws_last_frame += 1
-            }
+            if scene.toplevel_draw_tier(w.is_maximized, false, focused) != pass do continue
+            draw_toplevel_item(w, r, mbr, mbg, mbb, blur_px)
         }
     }
 
@@ -1735,6 +1781,13 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
         rc := window_screen_rect(w)
         if rc.w < 1 || rc.h < 1 do continue
         render.draw_rect_tex(r, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, v1_of(w.tex_vflip), 1.0, v2_of(w.tex_vflip), w.tex_id)
+    }
+
+    // 1c) Fullscreen toplevels above tiled/maximized windows and layer TOP/OVERLAY surfaces
+    for i in 0..<app.win_count {
+        w := &app.windows[i]
+        if !w.is_fullscreen || !wm.window_mapped(w.record) || w.is_popup || !w.tex_uploaded || w.tex_id == 0 do continue
+        draw_toplevel_item(w, r, mbr, mbg, mbb, blur_px)
     }
 
     // 2) Popups drawn last on top of tiling windows (with a thin dark border)
@@ -2326,6 +2379,35 @@ draw_software_cursor :: proc() {
         1.0, false, 0, 0, 0, 1, true, 0.0, 0.0, 1.0, 1.0, tid)
 }
 
+// --- M9: xdg_toplevel state/size-hint callback ---
+
+on_xdg_state_cb :: proc "c" (user: rawptr, sid: u64, maximized: c.int, fullscreen: c.int, min_w: i32, min_h: i32, max_w: i32, max_h: i32) {
+    context = runtime.default_context()
+    _ = user
+    w := find_item(sid)
+    if w == nil do return
+    nm := (maximized != 0)
+    nf := (fullscreen != 0)
+    changed_bounds := (w.is_maximized != nm || w.is_fullscreen != nf)
+    w.is_maximized = nm
+    w.is_fullscreen = nf
+    w.min_w = min_w
+    w.min_h = min_h
+    w.max_w = max_w
+    w.max_h = max_h
+    if changed_bounds {
+        // Force set_spring_targets_for_all to emit a fresh configure with updated states
+        // even if the tile size numerically matches the previous one.
+        w.last_cfg_w = -1
+        w.last_cfg_h = -1
+        apply_layout()
+        if nf {
+            for i in 0..<8 { _ = step_springs(0.25) }
+        }
+    }
+    request_redraw()
+}
+
 // --- M8: session lock & DND compositor callbacks ---
 
 find_lock_surface_id :: proc() -> u64 {
@@ -2702,6 +2784,406 @@ m8_self_test_cb :: proc "c" (data: rawptr) -> c.int {
     return 0
 }
 
+// --- M9 self-test orchestrator ---
+
+m9_ticks := 0
+m9_stage := 0
+m9_stage_tick := 0
+m9_retries := 0
+m9_wx, m9_wy, m9_ww, m9_wh: f32 = 0, 0, 0, 0
+m9_scale_id: u64 = 0
+m9_xdg_id: u64 = 0
+
+m9_fail :: proc(msg: string) {
+    fmt.eprintf("[m9-test] FAIL: %s\n", msg)
+    app.self_test_failed = true
+    shim.ts_server_stop(app.server)
+}
+
+m9_spawn :: proc(mode, tag: string) {
+    bin := find_test_binary("m9_client")
+    if bin == "" {
+        m9_fail("m9_client binary not found")
+        return
+    }
+    log_path := fmt.tprintf("/tmp/tessera-m9-%s.log", tag)
+    os.remove(log_path)
+    cmd_str := fmt.tprintf(`"%s" "%s" > "%s" 2>&1`, bin, mode, log_path)
+    cmd_c := strings.clone_to_cstring(cmd_str, context.temp_allocator)
+    pid := shim.ts_spawn_command(cstring(&app.socket_name[0]), cmd_c)
+    fmt.printf("[m9-test] spawned m9_client %s pid=%d log=%s\n", mode, pid, log_path)
+}
+
+m9_read_log :: proc(tag: string) -> string {
+    p := fmt.tprintf("/tmp/tessera-m9-%s.log", tag)
+    data, err := os.read_entire_file(p, context.temp_allocator)
+    if err != nil do return ""
+    return string(data)
+}
+
+m9_write_step :: proc(path: string, val: int) {
+    text := fmt.tprintf("%d", val)
+    if os.write_entire_file(path, transmute([]u8)text) != nil {
+        m9_fail(fmt.tprintf("failed to write step file %s", path))
+    }
+}
+
+m9_find_normal :: proc(w, h: i32) -> ^Window_Item {
+    for i in 0..<app.win_count {
+        it := &app.windows[i]
+        if it.is_cursor || it.is_lock || it.is_dnd_icon || it.is_popup || it.is_ime_popup || it.is_layer || it.is_subsurface do continue
+        if it.record.mapped && it.record.width == w && it.record.height == h do return it
+    }
+    return nil
+}
+
+m9_snap_and_rect :: proc(w: ^Window_Item) -> wm.Rect {
+    for i in 0..<8 { _ = step_springs(0.25) }
+    r := window_screen_rect(w)
+    m9_wx, m9_wy, m9_ww, m9_wh = r.x, r.y, r.w, r.h
+    return r
+}
+
+m9_self_test_cb :: proc "c" (data: rawptr) -> c.int {
+    context = runtime.default_context()
+    _ = data
+    m9_ticks += 1
+    t := m9_ticks
+    request_redraw()
+
+    if t > 700 {
+        m9_fail(fmt.tprintf("global timeout at stage=%d", m9_stage))
+        return 1
+    }
+
+    switch m9_stage {
+    case 0:
+        app.cfg.anim_enabled = false
+        app.cfg.fx_enabled = false
+        app.cam.zoom = 1
+        app.cam.cx = f32(app.out_w) * 0.5
+        app.cam.cy = f32(app.out_h) * 0.5
+        apply_layout()
+        for i in 0..<8 { _ = step_springs(0.25) }
+        shim.ts_server_set_output_scale(app.server, 1, 180) // preferred fractional scale = 1.5x
+        m9_spawn("pres", "pres")
+        m9_stage = 1
+        m9_stage_tick = t
+        return 0
+
+    case 1:
+        plog := m9_read_log("pres")
+        pcount := int(shim.ts_presentation_presented_count(app.server))
+        dcount := int(shim.ts_presentation_discarded_count(app.server))
+        fcount := int(shim.ts_presentation_feedback_count(app.server))
+        if strings.contains(plog, "M9_PRES_OK") && pcount >= 2 && dcount >= 2 && fcount >= 4 {
+            fmt.printf("[m9-test] wp_presentation v2 verified: feedback=%d presented=%d discarded=%d\n", fcount, pcount, dcount)
+            m9_spawn("scale", "scale")
+            m9_stage = 2
+            m9_stage_tick = t
+            return 0
+        }
+        if t - m9_stage_tick > 120 {
+            m9_fail(fmt.tprintf("presentation timed out: presented=%d discarded=%d feedback=%d log=%s", pcount, dcount, fcount, plog))
+            return 1
+        }
+        return 0
+
+    case 2:
+        slog := m9_read_log("scale")
+        w := m9_find_normal(300, 300)
+        if w != nil && w.tex_uploaded && w.tex_w == 600 && w.tex_h == 600 && strings.contains(slog, "M9_HIDPI_MAPPED") {
+            r := m9_snap_and_rect(w)
+            m9_scale_id = w.id
+            fmt.printf("[m9-test] HiDPI window mapped: logical=%dx%d tex=%dx%d screen=(%.0f,%.0f %.0fx%.0f)\n",
+                w.record.width, w.record.height, w.tex_w, w.tex_h, r.x, r.y, r.w, r.h)
+            m7_request_shot("m9_1_hidpi_scale2.ppm")
+            m9_stage = 3
+            m9_stage_tick = t
+            return 0
+        }
+        if t - m9_stage_tick > 120 {
+            m9_fail(fmt.tprintf("HiDPI 300x300 logical / 600x600 texture window not found: log=%s", slog))
+            return 1
+        }
+        request_redraw()
+        return 0
+
+    case 3:
+        if !m7_shot_done {
+            if t - m9_stage_tick > 60 { m9_fail("hidpi screenshot timed out"); return 1 }
+            request_redraw()
+            return 0
+        }
+        // Red 1px line at physical x=101 -> screen x = wx + (101.5/600)*ww
+        line_sx := i32(m9_wx + (101.5 / 600.0) * m9_ww + 0.5)
+        py := i32(m9_wy + 0.25 * m9_wh)
+        red_hit := false
+        hit_r, hit_g, hit_b: u8
+        for dx in i32(-3)..=3 {
+            r, g, b, ok := m7_ppm_pixel("m9_1_hidpi_scale2.ppm", line_sx + dx, py)
+            if ok && r > 100 && g < 110 && r > b {
+                red_hit = true
+                hit_r, hit_g, hit_b = r, g, b
+                break
+            }
+        }
+        yx := i32(m9_wx + (450.0 / 600.0) * m9_ww)
+        yy := i32(m9_wy + (450.0 / 600.0) * m9_wh)
+        yr, yg, yb, yok := m7_ppm_pixel("m9_1_hidpi_scale2.ppm", yx, yy)
+        bx := i32(m9_wx + (30.0 / 600.0) * m9_ww)
+        br, bg, bb, bok := m7_ppm_pixel("m9_1_hidpi_scale2.ppm", bx, py)
+        yellow_ok := yok && yr > 180 && yg > 160 && yb < 100
+        blue_ok := bok && br < 80 && bb > 160
+        fmt.printf("[m9-test] HiDPI pixels: line_hit=%v (%d,%d,%d) yellow=(%d,%d,%d) blue=(%d,%d,%d)\n",
+            red_hit, hit_r, hit_g, hit_b, yr, yg, yb, br, bg, bb)
+        if red_hit && yellow_ok && blue_ok {
+            m9_retries = 0
+            m9_write_step("/tmp/m9_scale_step", 1)
+            m9_stage = 4
+            m9_stage_tick = t
+            return 0
+        }
+        m9_retries += 1
+        if m9_retries <= 6 {
+            request_redraw()
+            m7_request_shot("m9_1_hidpi_scale2.ppm")
+            return 0
+        }
+        m9_fail("HiDPI full-resolution texture pixel checks failed (1px odd-x red line missing)")
+        return 1
+
+    case 4:
+        slog := m9_read_log("scale")
+        w := find_item(m9_scale_id)
+        if w != nil && w.record.width == 400 && w.record.height == 300 &&
+           w.tex_uploaded && w.tex_w == 600 && w.tex_h == 450 &&
+           strings.contains(slog, "M9_FRAC_COMMITTED") {
+            r := m9_snap_and_rect(w)
+            fmt.printf("[m9-test] fractional 1.5x window: logical=%dx%d tex=%dx%d screen=(%.0f,%.0f %.0fx%.0f)\n",
+                w.record.width, w.record.height, w.tex_w, w.tex_h, r.x, r.y, r.w, r.h)
+            m7_request_shot("m9_2_fractional.ppm")
+            m9_stage = 5
+            m9_stage_tick = t
+            return 0
+        }
+        if t - m9_stage_tick > 120 {
+            lw, lh, tw, th := 0, 0, 0, 0
+            if w != nil { lw = int(w.record.width); lh = int(w.record.height); tw = int(w.tex_w); th = int(w.tex_h) }
+            m9_fail(fmt.tprintf("fractional logical 400x300 / tex 600x450 not reached: lw=%d lh=%d tw=%d th=%d log=%s",
+                lw, lh, tw, th, slog))
+            return 1
+        }
+        request_redraw()
+        return 0
+
+    case 5:
+        if !m7_shot_done {
+            if t - m9_stage_tick > 60 { m9_fail("fractional screenshot timed out"); return 1 }
+            request_redraw()
+            return 0
+        }
+        r1, g1, b1, ok1 := m7_ppm_pixel("m9_2_fractional.ppm", i32(m9_wx + 0.25 * m9_ww), i32(m9_wy + 0.25 * m9_wh))
+        r2, g2, b2, ok2 := m7_ppm_pixel("m9_2_fractional.ppm", i32(m9_wx + 0.75 * m9_ww), i32(m9_wy + 0.6 * m9_wh))
+        mag1 := ok1 && r1 > 170 && g1 < 90 && b1 > 170
+        mag2 := ok2 && r2 > 170 && g2 < 90 && b2 > 170
+        fmt.printf("[m9-test] fractional pixels: (%d,%d,%d) (%d,%d,%d) ok=%v/%v\n", r1, g1, b1, r2, g2, b2, mag1, mag2)
+        if mag1 && mag2 {
+            m9_write_step("/tmp/m9_scale_step", 2) // dismiss scale window
+            m9_spawn("fracdup", "fracdup")
+            m9_spawn("badsize", "badsize")
+            m9_stage = 6
+            m9_stage_tick = t
+            return 0
+        }
+        m9_retries += 1
+        if m9_retries <= 5 {
+            request_redraw()
+            m7_request_shot("m9_2_fractional.ppm")
+            return 0
+        }
+        m9_fail("fractional scale texture pixels did not match")
+        return 1
+
+    case 6:
+        flog := m9_read_log("fracdup")
+        blog := m9_read_log("badsize")
+        if strings.contains(flog, "M9_FRAC_DUP_ERR") && strings.contains(blog, "M9_BADSIZE_ERR") {
+            fmt.printf("[m9-test] protocol errors verified: fracdup=1 badsize=1\n")
+            m9_spawn("xdgstate", "xdg")
+            m9_stage = 7
+            m9_stage_tick = t
+            return 0
+        }
+        if t - m9_stage_tick > 120 {
+            m9_fail(fmt.tprintf("fracdup/badsize protocol errors missing: f=%v b=%v", strings.contains(flog, "M9_FRAC_DUP_ERR"), strings.contains(blog, "M9_BADSIZE_ERR")))
+            return 1
+        }
+        return 0
+
+    case 7:
+        xlog := m9_read_log("xdg")
+        if strings.contains(xlog, "M9_XDG_INITIAL") {
+            for i in 0..<app.win_count {
+                it := &app.windows[i]
+                if it.id == m9_scale_id || !it.record.mapped || it.is_popup || it.is_layer || it.is_cursor || it.is_lock do continue
+                if it.is_maximized || it.is_fullscreen do continue
+                m9_xdg_id = it.id
+                break
+            }
+            if m9_xdg_id != 0 {
+                m9_write_step("/tmp/m9_xdg_step", 1)
+                m9_stage = 8
+                m9_stage_tick = t
+            }
+        }
+        if t - m9_stage_tick > 80 {
+            m9_fail(fmt.tprintf("xdgstate initial map timed out: log=%s", xlog))
+            return 1
+        }
+        return 0
+
+    case 8:
+        w := find_item(m9_xdg_id)
+        xlog := m9_read_log("xdg")
+        if w != nil && strings.contains(xlog, "M9_XDG_STEP1_DONE") &&
+           w.min_w == 400 && w.min_h == 300 && w.max_w == 1000 && w.max_h == 900 {
+            fmt.printf("[m9-test] double-buffered min/max hints applied in WM: min=%dx%d max=%dx%d\n", w.min_w, w.min_h, w.max_w, w.max_h)
+            m9_write_step("/tmp/m9_xdg_step", 2)
+            m9_stage = 9
+            m9_stage_tick = t
+            return 0
+        }
+        if t - m9_stage_tick > 80 {
+            mw1, mw2, mw3, mw4 := 0, 0, 0, 0
+            if w != nil { mw1 = int(w.min_w); mw2 = int(w.min_h); mw3 = int(w.max_w); mw4 = int(w.max_h) }
+            m9_fail(fmt.tprintf("min/max hints not applied: %d,%d,%d,%d log=%s", mw1, mw2, mw3, mw4, xlog))
+            return 1
+        }
+        return 0
+
+    case 9:
+        w := find_item(m9_xdg_id)
+        xlog := m9_read_log("xdg")
+        if w != nil && w.is_maximized && !w.is_fullscreen && w.tex_uploaded && strings.contains(xlog, "M9_XDG_STEP2_DONE") {
+            r := m9_snap_and_rect(w)
+            u := usable_screen_rect()
+            cw, ch := scene.size_hints_clamp(i32(u.w + 0.5), i32(u.h + 0.5),
+                scene.Size_Hints{min_w = w.min_w, min_h = w.min_h, max_w = w.max_w, max_h = w.max_h})
+            if abs(r.w - f32(cw)) < 2.0 && abs(r.h - f32(ch)) < 2.0 {
+                fmt.printf("[m9-test] maximized rect matches usable area: (%.0f,%.0f %.0fx%.0f)\n", r.x, r.y, r.w, r.h)
+                m7_request_shot("m9_3_maximized.ppm")
+                m9_stage = 10
+                m9_stage_tick = t
+            }
+        }
+        if m9_stage == 9 && t - m9_stage_tick > 100 {
+            m9_fail(fmt.tprintf("maximized state/rect timed out: log=%s", xlog))
+            return 1
+        }
+        return 0
+
+    case 10:
+        if !m7_shot_done {
+            if t - m9_stage_tick > 60 { m9_fail("maximized screenshot timed out"); return 1 }
+            request_redraw()
+            return 0
+        }
+        r1, g1, b1, ok1 := m7_ppm_pixel("m9_3_maximized.ppm", i32(m9_wx + 30), i32(m9_wy + 30))
+        r2, g2, b2, ok2 := m7_ppm_pixel("m9_3_maximized.ppm", i32(m9_wx + m9_ww - 30), i32(m9_wy + 40))
+        ok := ok1 && ok2 && r1 < 80 && g1 > 170 && b1 > 170 && r2 < 80 && g2 > 170 && b2 > 170
+        fmt.printf("[m9-test] maximized pixels: (%d,%d,%d) (%d,%d,%d) ok=%v\n", r1, g1, b1, r2, g2, b2, ok)
+        if ok {
+            m9_write_step("/tmp/m9_xdg_step", 3)
+            m9_stage = 11
+            m9_stage_tick = t
+        } else {
+            m9_retries += 1
+            if m9_retries <= 5 { request_redraw(); m7_request_shot("m9_3_maximized.ppm"); return 0 }
+            m9_fail("maximized cyan pixels not visible")
+        }
+        return 0
+
+    case 11:
+        w := find_item(m9_xdg_id)
+        xlog := m9_read_log("xdg")
+        if w != nil && w.is_fullscreen && !w.is_maximized && w.tex_uploaded && strings.contains(xlog, "M9_XDG_STEP3_DONE") {
+            r := m9_snap_and_rect(w)
+            if abs(r.x) < 2.0 && abs(r.y) < 2.0 && abs(r.w - f32(app.out_w)) < 2.0 && abs(r.h - f32(app.out_h)) < 2.0 {
+                fmt.printf("[m9-test] fullscreen rect covers full output: (%.0f,%.0f %.0fx%.0f)\n", r.x, r.y, r.w, r.h)
+                m7_request_shot("m9_4_fullscreen.ppm")
+                m9_stage = 12
+                m9_stage_tick = t
+            }
+        }
+        if m9_stage == 11 && t - m9_stage_tick > 100 {
+            m9_fail(fmt.tprintf("fullscreen state/rect timed out: log=%s", xlog))
+            return 1
+        }
+        return 0
+
+    case 12:
+        if !m7_shot_done {
+            if t - m9_stage_tick > 60 { m9_fail("fullscreen screenshot timed out"); return 1 }
+            request_redraw()
+            return 0
+        }
+        r1, g1, b1, ok1 := m7_ppm_pixel("m9_4_fullscreen.ppm", 30, 30)
+        r2, g2, b2, ok2 := m7_ppm_pixel("m9_4_fullscreen.ppm", app.out_w - 30, app.out_h - 30)
+        r3, g3, b3, ok3 := m7_ppm_pixel("m9_4_fullscreen.ppm", app.out_w / 2, 200)
+        ok := ok1 && ok2 && ok3 &&
+              r1 > 180 && g1 < 90 && b1 > 120 &&
+              r2 > 180 && g2 < 90 && b2 > 120 &&
+              r3 > 180 && g3 < 90 && b3 > 120
+        fmt.printf("[m9-test] fullscreen pixels: (%d,%d,%d) (%d,%d,%d) (%d,%d,%d) ok=%v\n", r1, g1, b1, r2, g2, b2, r3, g3, b3, ok)
+        if ok {
+            m9_retries = 0
+            m9_write_step("/tmp/m9_xdg_step", 4)
+            m9_stage = 13
+            m9_stage_tick = t
+        } else {
+            m9_retries += 1
+            if m9_retries <= 5 { request_redraw(); m7_request_shot("m9_4_fullscreen.ppm"); return 0 }
+            m9_fail("fullscreen pink pixels not visible across output corners")
+        }
+        return 0
+
+    case 13:
+        w := find_item(m9_xdg_id)
+        xlog := m9_read_log("xdg")
+        if w != nil && !w.is_fullscreen && !w.is_maximized && strings.contains(xlog, "M9_XDG_STEP4_DONE") && strings.contains(xlog, "max=0 full=0 tiled=1") {
+            fmt.println("[m9-test] unset_fullscreen restored TILED_* states and window geometry")
+            m9_write_step("/tmp/m9_xdg_step", 5)
+            m9_stage = 14
+            m9_stage_tick = t
+            return 0
+        }
+        if t - m9_stage_tick > 80 {
+            m9_fail(fmt.tprintf("unset_fullscreen did not restore tiled state: log=%s", xlog))
+            return 1
+        }
+        return 0
+
+    case 14:
+        w := find_item(m9_xdg_id)
+        xlog := m9_read_log("xdg")
+        flags_clear := (w == nil || (!w.is_maximized && !w.is_fullscreen))
+        if strings.contains(xlog, "M9_XDG_STEP5_DONE") && flags_clear {
+            fmt.printf("[m9-test] unset_maximized restored tiled state; total presentation presented=%d discarded=%d\n",
+                int(shim.ts_presentation_presented_count(app.server)), int(shim.ts_presentation_discarded_count(app.server)))
+            fmt.println("[self-test] PASS")
+            shim.ts_server_stop(app.server)
+            return 1
+        }
+        if t - m9_stage_tick > 80 {
+            m9_fail(fmt.tprintf("unset_maximized timed out: flags_clear=%v log=%s", flags_clear, xlog))
+            return 1
+        }
+        return 0
+    }
+    return 0
+}
+
 m7_ticks := 0
 m7_stage := 0
 m7_stage_tick := 0
@@ -3053,6 +3535,8 @@ main :: proc() {
             app.m7_test = true
         } else if args[i] == "--m8-test" {
             app.m8_test = true
+        } else if args[i] == "--m9-test" {
+            app.m9_test = true
         } else if args[i] == "--m5-test" {
             app.m5_test = true
         } else if args[i] == "--m3b-test" {
@@ -3181,6 +3665,7 @@ main :: proc() {
     shim.ts_server_set_activate_cb(app.server, on_surface_activate_cb, nil)
     shim.ts_session_lock_set_change_cb(app.server, on_lock_change_cb, nil)
     shim.ts_dnd_set_change_cb(app.server, on_dnd_change_cb, nil)
+    shim.ts_xdg_set_state_cb(app.server, on_xdg_state_cb, nil)
     shim.ts_server_set_sighup_callback(app.server, reload_config_cb, nil)
     if dump_frame_path != "" {
         shim.ts_server_add_timer(app.server, 250, dump_frame_timer_cb, nil)
@@ -3301,6 +3786,13 @@ main :: proc() {
         app.cam.cx = f32(app.out_w) * 0.5
         app.cam.cy = f32(app.out_h) * 0.5
         shim.ts_server_add_timer(app.server, 100, m8_self_test_cb, nil)
+    }
+    if app.m9_test {
+        app.self_test_failed = false
+        app.cam.zoom = 1
+        app.cam.cx = f32(app.out_w) * 0.5
+        app.cam.cy = f32(app.out_h) * 0.5
+        shim.ts_server_add_timer(app.server, 100, m9_self_test_cb, nil)
     }
     if app.m5_test {
         app.self_test_failed = false

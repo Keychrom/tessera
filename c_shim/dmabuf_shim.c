@@ -466,20 +466,16 @@ int ts_surface_copy_dmabuf_pixels(ts_server *s, uint64_t surface_id,
     void *base = mmap(NULL, map_len, PROT_READ, MAP_SHARED, wb->fd, (off_t)base_off);
     if (base == MAP_FAILED || !base) return -2;
 
-    int32_t scale = sc->current_scale > 0 ? sc->current_scale : 1;
-    int32_t lw = wb->w / scale, lh = wb->h / scale;
+    /* Upload full buffer resolution so HiDPI buffers keep native texel detail. */
+    int32_t lw = wb->w, lh = wb->h;
     size_t cap_px = out_cap / 4u;
     int ok = -4;
-    if (lw > 0 && lh > 0 && wb->w % scale == 0 && wb->h % scale == 0 && (size_t)(lw * lh) <= cap_px) {
+    if (lw > 0 && lh > 0 && (size_t)(lw * lh) <= cap_px) {
         const uint8_t *src = (const uint8_t *)base + delta;
         for (int32_t y = 0; y < lh; y++) {
-            const uint8_t *srow = src + (size_t)(y * scale) * wb->stride;
+            const uint8_t *srow = src + (size_t)y * wb->stride;
             uint8_t *drow = (uint8_t *)out_pixels + (size_t)y * lw * 4u;
-            if (scale == 1) {
-                memcpy(drow, srow, (size_t)lw * 4u);
-            } else {
-                for (int32_t x = 0; x < lw; x++) memcpy(drow + x * 4, srow + x * scale * 4, 4);
-            }
+            memcpy(drow, srow, (size_t)lw * 4u);
         }
         ok = 0;
     }

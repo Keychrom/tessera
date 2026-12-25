@@ -294,6 +294,17 @@ open_fade = true          # 新規窓のフェード＆スケール補間
 
 公開用の貢献規程（英語）を [`CONTRIBUTING.md`](./CONTRIBUTING.md) に整備しました。アーキテクチャの原則（C シムと Odin の責務分担・サーフェスロール不変・フレームコールバックの保証・セッションロックのセキュリティ不変条件）、ビルド・単体テスト・マイルストーンセルフテスト・スクリプト検証手順、プロトコル追加の 8 ステップ手順、PR チェックリストを記載しています。
 
+### M9 の自動セルフテスト（`wp_presentation-time`・HiDPI／分数スケール・`xdg-shell` 状態と min/max ヒント）
+
+```bash
+./build/tessera --socket tessera-m9test --m9-test
+```
+
+`tests/m9_client.c` を `pres`・`scale`・`fracdup`・`badsize`・`xdgstate` の 5 モードで起動します。
+- `pres`: `wp_presentation`（v2 広告、`clock_id` で `CLOCK_MONOTONIC` を通知）に対して `feedback(surface, cb)` で `wp_presentation_feedback` を登録し、1 枚目の通常バッファ提示で `sync_output`（バインド済み `wl_output` ごと）・`presented`（`sec_hi/sec_lo`・`nsec < 1e9`・`refresh_ns`・単調増加する `seq`・`WP_PRESENTATION_FEEDBACK_KIND_VSYNC`）を受け取ること、次の提示前に置き換えられた未提示フィードバックが `discarded` で破棄されること、NULL バッファ（非表示）commit に紐付いたフィードバックが即座に `discarded` になることを検証します。
+- `scale` / `fracdup`: 整数 `wl_surface.set_buffer_scale(2)` で物理 `600×600`・論理 `300×300` を attach し、CPU 側の間引き縮小を廃止して**バッファ原寸のままテクスチャ化**するため、物理奇数列 `x=101` の 1 物理ピクセル赤線（旧方式の 2 ピクセル間引きでは消える位置）が描画結果 PPM（`/tmp/m9_1_hidpi_scale2.ppm`）に残ることをピクセルと PNG 目視の両方で確認します。次に `wp_fractional_scale_manager_v1` で `preferred_scale=180`（1.5x）を受け取り、物理 `600×450` バッファから論理 `400×300` を算出（`/tmp/m9_2_fractional.ppm` で色を確認）します。`fracdup` が同一 `wl_surface` への 2 回目の `get_fractional_scale` で `WP_FRACTIONAL_SCALE_MANAGER_V1_ERROR_FRACTIONAL_SCALE_EXISTS` を受けることも検証します。
+- `xdgstate` / `badsize`: `set_min_size(400,300)`・`set_max_size(1000,900)` が double-buffered（`wl_surface.commit` で確定し WM へ通知）に反映されること、`set_maximized` で `MAXIMIZED` state と作業領域サイズ（max ヒント `1000` でクランプされた `1000×720`）の `configure`、画像のシアン `0x14d2dc` 塗り（`/tmp/m9_3_maximized.ppm`）が得られることを確認します。`set_fullscreen(NULL)` では `MAXIMIZED`／`TILED_*` を含まない `FULLSCREEN` state と出力全面 `1280×720` で `configure` され、パネル類や通常タイル窓より上に描画されて画面四隅までピンク `0xe628aa` になること（`/tmp/m9_4_fullscreen.ppm`）を検証します。`unset_fullscreen`・`set_maximized` → `unset_maximized` で通常の `TILED_*` 状態へ戻り、`badsize`（max `300×200` に対し min `400×300`）が `XDG_TOPLEVEL_ERROR_INVALID_SIZE` で拒否されることを確認して `[self-test] PASS` を出します。
+
 ### インストールとセッション起動（M7）
 
 ビルド後に以下でシステムへインストールできます（`DESTDIR` によるパッケージング用ステージング、`PREFIX` の変更に対応）。
@@ -350,5 +361,6 @@ WAYLAND_DISPLAY=tessera-0 quickshell -p /path/to/shell.qml
 | M6 | `zwp_linux_dmabuf_v1`（v3・LINEAR）と EGLImage GPU 取り込み・mmap フォールバック（完了。実機 TTY 上での検証・modifier 拡張は残課題） |
 | M7 | サーバーサイドカーソル（ロール 6・hotspot・フォールバック矢印）・`xdg_activation_v1`・セッションスクリプト／`install.sh`（完了） |
 | M8 | `ext_session_lock_v1` セッションロック（ロール 7・ロック面隔離・死亡時ロック維持）・`wl_data_device` ドラッグ＆ドロップ（ロール 8・action ネゴシエーション・`used` ソース拒否）・`CONTRIBUTING.md`（完了。実機 TTY ロック検証は残課題） |
+| M9 | `wp_presentation-time`（v2・`CLOCK_MONOTONIC`・`presented`/`discarded`）・HiDPI 原寸テクスチャ化（整数 `buffer_scale`）と `wp_fractional_scale_v1`・`xdg-shell` の最大化／フルスクリーン状態と min/max サイズ double-buffer 制約（完了。実機リフレッシュ周期の厳密測定・複数モニターは残課題） |
 
 詳細は [`DESIGN.md`](./DESIGN.md) を参照してください。

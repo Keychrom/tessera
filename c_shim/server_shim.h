@@ -12,6 +12,15 @@ extern "C" {
 typedef struct ts_server ts_server;
 typedef struct ts_surface_ctx ts_surface_ctx;
 
+/* M9: output scale, presentation feedback counts, xdg window state callback */
+void ts_server_set_output_scale(ts_server *s, int32_t output_scale_int, uint32_t preferred_frac_120);
+int ts_presentation_feedback_count(ts_server *s);
+int ts_presentation_presented_count(ts_server *s);
+int ts_presentation_discarded_count(ts_server *s);
+void ts_xdg_set_state_cb(ts_server *s, void (*cb)(void *user, uint64_t sid, int maximized, int fullscreen,
+                                                 int32_t min_w, int32_t min_h, int32_t max_w, int32_t max_h), void *user);
+
+
 /*
  * C boundary for libwayland-server.
  * Odin receives integer surface IDs, never wl_resource pointers.

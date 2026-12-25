@@ -213,29 +213,108 @@ static void tl_resize(struct wl_client *c, struct wl_resource *r, struct wl_reso
         xds->sc->server->xdg_hooks.on_toplevel_resize_edge(xds->sc->server->xdg_user, xds->sc->id, edges);
     }
 }
-static void tl_set_max_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) { (void)c;(void)r;(void)w;(void)h; }
-static void tl_set_min_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) { (void)c;(void)r;(void)w;(void)h; }
+void ts_xdg_emit_state_cb(ts_surface_ctx *sc) {
+    if (!sc || !sc->server || !sc->xds || !sc->server->on_xdg_state_cb) return;
+    struct ts_xdg_surface *xds = sc->xds;
+    sc->server->on_xdg_state_cb(sc->server->xdg_state_user, sc->id,
+                                xds->maximized, xds->fullscreen,
+                                xds->min_w, xds->min_h, xds->max_w, xds->max_h);
+}
+
+static void notify_state_and_fallback_cfg(struct ts_xdg_surface *xds, int32_t cfg_w, int32_t cfg_h) {
+    if (!xds || !xds->sc) return;
+    ts_surface_ctx *sc = xds->sc;
+    ts_server *s = sc->server;
+    uint32_t before_serial = xds->last_configure_serial;
+    ts_xdg_emit_state_cb(sc);
+    /* If Odin did not emit a configure during the callback (e.g. unmapped window), do it here. */
+    if (xds->last_configure_serial == before_serial) {
+        ts_xdg_send_toplevel_configure(s, sc->id, cfg_w, cfg_h, true);
+    }
+}
+
+static void tl_set_max_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
+    (void)c;
+    struct ts_xdg_surface *xds = wl_resource_get_user_data(r);
+    if (!xds) return;
+    if (w < 0 || h < 0 || (w != 0 && xds->pending_min_w != 0 && w < xds->pending_min_w) ||
+        (h != 0 && xds->pending_min_h != 0 && h < xds->pending_min_h)) {
+        wl_resource_post_error(r, XDG_TOPLEVEL_ERROR_INVALID_SIZE, "invalid maximum size %dx%d", w, h);
+        return;
+    }
+    xds->pending_max_w = w;
+    xds->pending_max_h = h;
+}
+static void tl_set_min_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
+    (void)c;
+    struct ts_xdg_surface *xds = wl_resource_get_user_data(r);
+    if (!xds) return;
+    if (w < 0 || h < 0 || (w != 0 && xds->pending_max_w != 0 && w > xds->pending_max_w) ||
+        (h != 0 && xds->pending_max_h != 0 && h > xds->pending_max_h)) {
+        wl_resource_post_error(r, XDG_TOPLEVEL_ERROR_INVALID_SIZE, "invalid minimum size %dx%d", w, h);
+        return;
+    }
+    xds->pending_min_w = w;
+    xds->pending_min_h = h;
+}
 static void tl_set_maximized(struct wl_client *c, struct wl_resource *r) {
     (void)c;
     struct ts_xdg_surface *xds = wl_resource_get_user_data(r);
-    if (xds && xds->sc) {
-        ts_xdg_send_toplevel_configure(xds->sc->server, xds->sc->id, s_out_w(xds), s_out_h(xds), true);
-    }
+    if (!xds || !xds->sc) return;
+    xds->maximized = 1;
+    xds->fullscreen = 0;
+    notify_state_and_fallback_cfg(xds, s_out_w(xds), s_out_h(xds));
 }
 static void tl_unset_maximized(struct wl_client *c, struct wl_resource *r) {
     (void)c;
     struct ts_xdg_surface *xds = wl_resource_get_user_data(r);
-    if (xds && xds->sc) {
-        ts_xdg_send_toplevel_configure(xds->sc->server, xds->sc->id, xds->sc->current_w > 0 ? xds->sc->current_w : 800, xds->sc->current_h > 0 ? xds->sc->current_h : 600, true);
-    }
+    if (!xds || !xds->sc) return;
+    xds->maximized = 0;
+    notify_state_and_fallback_cfg(xds, xds->sc->current_w > 0 ? xds->sc->current_w : 800,
+                                  xds->sc->current_h > 0 ? xds->sc->current_h : 600);
 }
 static void tl_set_fullscreen(struct wl_client *c, struct wl_resource *r, struct wl_resource *output) {
-    (void)c; (void)output;
+    (void)c;
     struct ts_xdg_surface *xds = wl_resource_get_user_data(r);
-    if (xds && xds->sc) ts_xdg_send_toplevel_configure(xds->sc->server, xds->sc->id, s_out_w(xds), s_out_h(xds), true);
+    if (!xds || !xds->sc) return;
+    if (output) {
+        struct wl_client *oc = wl_resource_get_client(output);
+        if (oc != c || wl_resource_instance_of(output, &wl_output_interface, NULL) == 0) {
+            wl_resource_post_error(r, WL_DISPLAY_ERROR_INVALID_OBJECT, "set_fullscreen output is invalid");
+            return;
+        }
+    }
+    xds->fullscreen = 1;
+    xds->maximized = 0;
+    notify_state_and_fallback_cfg(xds, s_out_w(xds), s_out_h(xds));
 }
-static void tl_unset_fullscreen(struct wl_client *c, struct wl_resource *r) { tl_unset_maximized(c, r); }
+static void tl_unset_fullscreen(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    struct ts_xdg_surface *xds = wl_resource_get_user_data(r);
+    if (!xds || !xds->sc) return;
+    xds->fullscreen = 0;
+    notify_state_and_fallback_cfg(xds, xds->sc->current_w > 0 ? xds->sc->current_w : 800,
+                                  xds->sc->current_h > 0 ? xds->sc->current_h : 600);
+}
 static void tl_set_minimized(struct wl_client *c, struct wl_resource *r) { (void)c;(void)r; }
+
+void ts_xdg_set_state_cb(ts_server *s, void (*cb)(void *user, uint64_t sid, int maximized, int fullscreen,
+                                                 int32_t min_w, int32_t min_h, int32_t max_w, int32_t max_h), void *user) {
+    if (!s) return;
+    s->on_xdg_state_cb = cb;
+    s->xdg_state_user = user;
+}
+
+static void apply_double_buffered_hints(struct ts_xdg_surface *xds) {
+    if (!xds) return;
+    int changed = (xds->min_w != xds->pending_min_w || xds->min_h != xds->pending_min_h ||
+                   xds->max_w != xds->pending_max_w || xds->max_h != xds->pending_max_h);
+    xds->min_w = xds->pending_min_w;
+    xds->min_h = xds->pending_min_h;
+    xds->max_w = xds->pending_max_w;
+    xds->max_h = xds->pending_max_h;
+    if (changed) ts_xdg_emit_state_cb(xds->sc);
+}
 
 static const struct xdg_toplevel_interface xdg_toplevel_impl = {
     .destroy = tl_destroy_req,
@@ -519,24 +598,36 @@ int ts_xdg_send_toplevel_configure(ts_server *s, uint64_t surface_id, int32_t w,
     struct ts_xdg_surface *xds = sc->xds;
     if (w < 1) w = 1;
     if (h < 1) h = 1;
+    uint32_t st_full = XDG_TOPLEVEL_STATE_FULLSCREEN;
+    uint32_t st_max = XDG_TOPLEVEL_STATE_MAXIMIZED;
+    uint32_t st_tile_l = XDG_TOPLEVEL_STATE_TILED_LEFT;
+    uint32_t st_tile_r = XDG_TOPLEVEL_STATE_TILED_RIGHT;
+    uint32_t st_tile_t = XDG_TOPLEVEL_STATE_TILED_TOP;
+    uint32_t st_tile_b = XDG_TOPLEVEL_STATE_TILED_BOTTOM;
+    uint32_t state_mask = 0;
+    if (xds->fullscreen) state_mask |= (1u << st_full);
+    else if (xds->maximized) state_mask |= (1u << st_max);
+    else state_mask |= (1u << st_tile_l) | (1u << st_tile_r) | (1u << st_tile_t) | (1u << st_tile_b);
+    if (activated) state_mask |= (1u << XDG_TOPLEVEL_STATE_ACTIVATED);
+
     /* Avoid re-sending an identical pending configure before the client acked it. */
     if (xds->initial_configure_sent && xds->last_acked_serial != xds->last_configure_serial &&
-        xds->configure_w == w && xds->configure_h == h) {
+        xds->configure_w == w && xds->configure_h == h && xds->last_configure_states == state_mask) {
         return 0;
     }
 
     struct wl_array states;
     wl_array_init(&states);
-    /* In a tiling compositor windows are tiled, not maximized. Sending MAXIMIZED
-       alongside a non-output size makes some clients treat it as fullscreen/maximized. */
-    uint32_t st_tile_l = XDG_TOPLEVEL_STATE_TILED_LEFT;
-    uint32_t st_tile_r = XDG_TOPLEVEL_STATE_TILED_RIGHT;
-    uint32_t st_tile_t = XDG_TOPLEVEL_STATE_TILED_TOP;
-    uint32_t st_tile_b = XDG_TOPLEVEL_STATE_TILED_BOTTOM;
-    memcpy(wl_array_add(&states, sizeof(uint32_t)), &st_tile_l, sizeof(uint32_t));
-    memcpy(wl_array_add(&states, sizeof(uint32_t)), &st_tile_r, sizeof(uint32_t));
-    memcpy(wl_array_add(&states, sizeof(uint32_t)), &st_tile_t, sizeof(uint32_t));
-    memcpy(wl_array_add(&states, sizeof(uint32_t)), &st_tile_b, sizeof(uint32_t));
+    if (xds->fullscreen) {
+        memcpy(wl_array_add(&states, sizeof(uint32_t)), &st_full, sizeof(uint32_t));
+    } else if (xds->maximized) {
+        memcpy(wl_array_add(&states, sizeof(uint32_t)), &st_max, sizeof(uint32_t));
+    } else {
+        memcpy(wl_array_add(&states, sizeof(uint32_t)), &st_tile_l, sizeof(uint32_t));
+        memcpy(wl_array_add(&states, sizeof(uint32_t)), &st_tile_r, sizeof(uint32_t));
+        memcpy(wl_array_add(&states, sizeof(uint32_t)), &st_tile_t, sizeof(uint32_t));
+        memcpy(wl_array_add(&states, sizeof(uint32_t)), &st_tile_b, sizeof(uint32_t));
+    }
     if (activated) {
         uint32_t st_act = XDG_TOPLEVEL_STATE_ACTIVATED;
         memcpy(wl_array_add(&states, sizeof(uint32_t)), &st_act, sizeof(uint32_t));
@@ -548,6 +639,7 @@ int ts_xdg_send_toplevel_configure(ts_server *s, uint64_t surface_id, int32_t w,
     xds->last_configure_serial = serial;
     xds->configure_w = w;
     xds->configure_h = h;
+    xds->last_configure_states = state_mask;
     xds->initial_configure_sent = 1;
     xdg_surface_send_configure(xds->xs_res, serial);
 
@@ -588,6 +680,7 @@ int ts_xdg_on_surface_commit(ts_surface_ctx *sc) {
         return 0;
     }
     struct ts_xdg_surface *xds = sc->xds;
+    apply_double_buffered_hints(xds);
     if (!xds->initial_configure_sent) {
         if (xds->tl_res) {
             int32_t cw = xds->configure_w > 0 ? xds->configure_w : (sc->pending_w > 0 ? sc->pending_w : 800);

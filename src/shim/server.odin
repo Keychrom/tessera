@@ -202,5 +202,12 @@ foreign shim_lib {
     ts_dnd_cancel_count :: proc(s: rawptr) -> c.int ---
     ts_data_device_cancel_dnd :: proc(s: rawptr) ---
     ts_keyboard_send_key_direct :: proc(s: rawptr, key: u32, state: u32, time_ms: u32) ---
+
+    // M9: presentation-time, HiDPI scale and xdg-shell window state hints
+    ts_server_set_output_scale :: proc(s: rawptr, output_scale_int: i32, preferred_frac_120: u32) ---
+    ts_presentation_feedback_count :: proc(s: rawptr) -> c.int ---
+    ts_presentation_presented_count :: proc(s: rawptr) -> c.int ---
+    ts_presentation_discarded_count :: proc(s: rawptr) -> c.int ---
+    ts_xdg_set_state_cb :: proc(s: rawptr, cb: proc "c" (user: rawptr, sid: u64, maximized: c.int, fullscreen: c.int, min_w: i32, min_h: i32, max_w: i32, max_h: i32), user: rawptr) ---
 }
 
