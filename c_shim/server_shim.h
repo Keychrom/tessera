@@ -79,6 +79,8 @@ void ts_server_dispatch_idle(ts_server *s);
 /* Expose Wayland globals interface for xdg_shim / seat in C */
 int ts_server_publish_xdg(ts_server *s);
 void ts_server_flush_clients(ts_server *s);
+void ts_server_complete_frame_callbacks(ts_server *s);
+void ts_server_set_output_size(ts_server *s, int32_t w, int32_t h);
 
 /* Keyboard keymap context created by server for client keymap upload */
 void *ts_server_get_xkb_context(ts_server *s);

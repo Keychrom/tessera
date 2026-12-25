@@ -7,10 +7,13 @@ GEN_DIR="$BUILD_DIR/protocols"
 mkdir -p "$BUILD_DIR" "$GEN_DIR"
 
 PKGS=(wayland-server wayland-client wayland-egl egl glesv2 xkbcommon wayland-protocols)
-for pkg in "${PKGS[@]}"; do
+TTY_PKGS=(libseat libdrm gbm libinput libudev)
+ALL_PKGS=("${PKGS[@]}" "${TTY_PKGS[@]}")
+for pkg in "${ALL_PKGS[@]}"; do
     if ! pkg-config --exists "$pkg"; then
         echo "error: missing pkg-config package: $pkg" >&2
-        echo "Arch Linux: sudo pacman -S --needed base-devel clang pkgconf wayland wayland-protocols libdrm mesa libxkbcommon foot" >&2
+        echo "Arch Linux: sudo pacman -S --needed base-devel clang pkgconf wayland wayland-protocols libdrm mesa libxkbcommon seatd libinput foot" >&2
+        echo "Debian/Ubuntu: sudo apt install build-essential clang pkgconf wayland-protocols libwayland-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev libxkbcommon-dev libseat-dev libinput-dev libudev-dev foot" >&2
         exit 1
     fi
 done
@@ -30,7 +33,8 @@ LAYER_XML="$ROOT_DIR/protocols/wlr-layer-shell-unstable-v1.xml"
 TI3_XML="$XML_ROOT/unstable/text-input/text-input-unstable-v3.xml"
 IM2_XML="$ROOT_DIR/protocols/input-method-unstable-v2.xml"
 VK1_XML="$ROOT_DIR/protocols/virtual-keyboard-unstable-v1.xml"
-if [[ ! -f "$XDG_XML" || ! -f "$DECO_XML" || ! -f "$PS_XML" || ! -f "$LAYER_XML" || ! -f "$TI3_XML" || ! -f "$IM2_XML" || ! -f "$VK1_XML" ]]; then
+XDO_XML="$ROOT_DIR/protocols/xdg-output-unstable-v1.xml"
+if [[ ! -f "$XDG_XML" || ! -f "$DECO_XML" || ! -f "$PS_XML" || ! -f "$LAYER_XML" || ! -f "$TI3_XML" || ! -f "$IM2_XML" || ! -f "$VK1_XML" || ! -f "$XDO_XML" ]]; then
     echo "error: protocol XML not found under $XML_ROOT (install wayland-protocols)" >&2
     exit 1
 fi
@@ -59,19 +63,22 @@ wayland-scanner server-header "$IM2_XML"   "$GEN_DIR/input-method-unstable-v2-se
 wayland-scanner private-code  "$IM2_XML"   "$GEN_DIR/input-method-unstable-v2-protocol.c"
 wayland-scanner client-header "$IM2_XML"   "$GEN_DIR/input-method-unstable-v2-client-protocol.h"
 
+wayland-scanner server-header "$XDO_XML"   "$GEN_DIR/xdg-output-server-protocol.h"
+wayland-scanner private-code  "$XDO_XML"   "$GEN_DIR/xdg-output-protocol.c"
+wayland-scanner client-header "$XDO_XML"   "$GEN_DIR/xdg-output-client-protocol.h"
 wayland-scanner server-header "$VK1_XML"   "$GEN_DIR/virtual-keyboard-unstable-v1-server-protocol.h"
 wayland-scanner private-code  "$VK1_XML"   "$GEN_DIR/virtual-keyboard-unstable-v1-protocol.c"
 wayland-scanner client-header "$VK1_XML"   "$GEN_DIR/virtual-keyboard-unstable-v1-client-protocol.h"
 
 echo "[2/3] Compiling C shim..."
-CFLAGS=(-O2 -Wall -Wextra -Wno-unused-parameter -fPIC -I"$ROOT_DIR/c_shim" -I"$GEN_DIR" $(pkg-config --cflags "${PKGS[@]}"))
+CFLAGS=(-O2 -Wall -Wextra -Wno-unused-parameter -fPIC -I"$ROOT_DIR/c_shim" -I"$GEN_DIR" $(pkg-config --cflags "${ALL_PKGS[@]}"))
 OBJS=()
-for src in server_shim.c xdg_shim.c nested_shim.c data_shim.c layer_shell.c subsurface_shim.c ime_shim.c; do
+for src in server_shim.c xdg_shim.c nested_shim.c data_shim.c layer_shell.c subsurface_shim.c ime_shim.c xdg_output_shim.c tty_shim.c; do
     obj="$BUILD_DIR/${src%.c}.o"
     clang "${CFLAGS[@]}" -c "$ROOT_DIR/c_shim/$src" -o "$obj"
     OBJS+=("$obj")
 done
-for gen in xdg-shell-protocol.c xdg-decoration-protocol.c primary-selection-protocol.c wlr-layer-shell-protocol.c text-input-unstable-v3-protocol.c input-method-unstable-v2-protocol.c virtual-keyboard-unstable-v1-protocol.c; do
+for gen in xdg-shell-protocol.c xdg-decoration-protocol.c primary-selection-protocol.c wlr-layer-shell-protocol.c text-input-unstable-v3-protocol.c input-method-unstable-v2-protocol.c virtual-keyboard-unstable-v1-protocol.c xdg-output-protocol.c; do
     obj="$BUILD_DIR/${gen%.c}.o"
     clang "${CFLAGS[@]}" -c "$GEN_DIR/$gen" -o "$obj"
     OBJS+=("$obj")
@@ -114,7 +121,7 @@ if [[ -f "$ROOT_DIR/tests/m3b_client.c" ]]; then
 fi
 
 echo "[3/3] Building tessera (Odin)..."
-LIBS=($(pkg-config --libs "${PKGS[@]}"))
+LIBS=($(pkg-config --libs "${ALL_PKGS[@]}"))
 SYSROOT_LINK_FLAGS=""
 for f in "${EXTRA_SYSROOT[@]}"; do SYSROOT_LINK_FLAGS="$SYSROOT_LINK_FLAGS $f"; done
 odin build "$ROOT_DIR/src" -out:"$BUILD_DIR/tessera" -debug \

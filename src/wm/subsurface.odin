@@ -20,7 +20,8 @@ subsurface_screen_origin :: proc(
         for j in 0..<len(ids) {
             if ids[j] == cur { next = j; break }
         }
-        if next < 0 || next == index do return x, y, false
+        if next < 0 do return x, y, true // parent is a root toplevel (not a subsurface in this list)
+        if next == index do return x, y, false
         x += f32(rel_xs[next])
         y += f32(rel_ys[next])
         cur = parent_ids[next]

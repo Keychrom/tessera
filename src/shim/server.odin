@@ -85,6 +85,16 @@ Ime_Hooks :: struct {
     on_ime_cursor_rect:   Ime_Cursor_Rect_Proc,
 }
 
+Tty_Hooks :: struct {
+    on_resize:          Nested_On_Resize_Proc,
+    on_close:           Nested_On_Close_Proc,
+    on_key:             Nested_On_Key_Proc,
+    on_modifiers:       Nested_On_Mods_Proc,
+    on_pointer_motion:  Nested_On_Ptr_Motion_Proc,
+    on_pointer_button:  Nested_On_Ptr_Button_Proc,
+    on_pointer_axis:    Nested_On_Ptr_Axis_Proc,
+}
+
 WL_EVENT_READABLE :: 0x01
 WL_EVENT_WRITABLE :: 0x02
 
@@ -134,6 +144,20 @@ foreign shim_lib {
     ts_ime_surface_is_popup :: proc(s: rawptr, surface_id: u64) -> c.int ---
     ts_ime_visible_popup_surface :: proc(s: rawptr) -> u64 ---
     ts_ime_has_keyboard_grab :: proc(s: rawptr) -> c.int ---
+
+    ts_server_set_output_size :: proc(s: rawptr, w: i32, h: i32) ---
+    ts_server_complete_frame_callbacks :: proc(s: rawptr) ---
+    ts_tty_open :: proc(preferred_w: c.int, preferred_h: c.int, out_w: ^i32, out_h: ^i32) -> c.int ---
+    ts_tty_init_egl :: proc() -> c.int ---
+    ts_tty_make_current :: proc() ---
+    ts_tty_swap_buffers :: proc() -> c.int ---
+    ts_tty_attach_hooks :: proc(hooks: ^Tty_Hooks, user: rawptr, server_ptr: rawptr) ---
+    ts_tty_start_loop_integrations :: proc(server_ptr: rawptr, redraw_cb: proc "c" (user: rawptr) -> c.int, user: rawptr) -> c.int ---
+    ts_tty_request_redraw :: proc() ---
+    ts_tty_is_closed :: proc() -> bool ---
+    ts_tty_mod_active :: proc(which: c.int) -> c.int ---
+    ts_tty_destroy :: proc() ---
+    ts_tty_dry_run :: proc(preferred_w: c.int, preferred_h: c.int) -> c.int ---
 
     ts_nested_create :: proc(w: c.int, h: c.int, title: cstring) -> rawptr ---
     ts_nested_init_egl :: proc(n: rawptr) -> c.int ---

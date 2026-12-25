@@ -1,4 +1,6 @@
 #include "shim_internal.h"
+#define s_out_w(x) ((x) && (x)->sc && (x)->sc->server && (x)->sc->server->out_w > 0 ? (x)->sc->server->out_w : 1280)
+#define s_out_h(x) ((x) && (x)->sc && (x)->sc->server && (x)->sc->server->out_h > 0 ? (x)->sc->server->out_h : 720)
 #include "xdg_shim.h"
 #include "xdg-shell-server-protocol.h"
 #include "xdg-decoration-server-protocol.h"
@@ -217,7 +219,7 @@ static void tl_set_maximized(struct wl_client *c, struct wl_resource *r) {
     (void)c;
     struct ts_xdg_surface *xds = wl_resource_get_user_data(r);
     if (xds && xds->sc) {
-        ts_xdg_send_toplevel_configure(xds->sc->server, xds->sc->id, 1280, 720, true);
+        ts_xdg_send_toplevel_configure(xds->sc->server, xds->sc->id, s_out_w(xds), s_out_h(xds), true);
     }
 }
 static void tl_unset_maximized(struct wl_client *c, struct wl_resource *r) {
@@ -230,7 +232,7 @@ static void tl_unset_maximized(struct wl_client *c, struct wl_resource *r) {
 static void tl_set_fullscreen(struct wl_client *c, struct wl_resource *r, struct wl_resource *output) {
     (void)c; (void)output;
     struct ts_xdg_surface *xds = wl_resource_get_user_data(r);
-    if (xds && xds->sc) ts_xdg_send_toplevel_configure(xds->sc->server, xds->sc->id, 1280, 720, true);
+    if (xds && xds->sc) ts_xdg_send_toplevel_configure(xds->sc->server, xds->sc->id, s_out_w(xds), s_out_h(xds), true);
 }
 static void tl_unset_fullscreen(struct wl_client *c, struct wl_resource *r) { tl_unset_maximized(c, r); }
 static void tl_set_minimized(struct wl_client *c, struct wl_resource *r) { (void)c;(void)r; }
@@ -406,7 +408,8 @@ static void wm_base_create_positioner(struct wl_client *c, struct wl_resource *r
     struct positioner_ctx *pc = calloc(1, sizeof(*pc));
     if (!pc) { wl_resource_destroy(pr); return; }
     pc->size_wh[0] = 100; pc->size_wh[1] = 100;
-    pc->parent_w = 1280; pc->parent_h = 720;
+    ts_server *srv = wl_resource_get_user_data(r);
+    pc->parent_w = srv && srv->out_w > 0 ? srv->out_w : 1280; pc->parent_h = srv && srv->out_h > 0 ? srv->out_h : 720;
     wl_resource_set_implementation(pr, &positioner_impl, pc, pos_destroy_func);
 }
 

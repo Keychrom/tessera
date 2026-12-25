@@ -297,8 +297,8 @@ int ts_layer_on_surface_commit(ts_surface_ctx *sc) {
             uint32_t ch = ls->height;
             uint32_t lr_mask = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
             uint32_t tb_mask = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
-            if (ls->width == 0 && (ls->anchor & lr_mask) == lr_mask) cw = 1280;
-            if (ls->height == 0 && (ls->anchor & tb_mask) == tb_mask) ch = 720;
+            if (ls->width == 0 && (ls->anchor & lr_mask) == lr_mask) cw = (uint32_t)(sc->server->out_w > 0 ? sc->server->out_w : 1280);
+            if (ls->height == 0 && (ls->anchor & tb_mask) == tb_mask) ch = (uint32_t)(sc->server->out_h > 0 ? sc->server->out_h : 720);
             ts_layer_send_configure(sc->server, sc->id, cw, ch);
         }
         /* Hold any pre-configure buffer and release it cleanly. */

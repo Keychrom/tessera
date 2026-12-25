@@ -1,4 +1,6 @@
-# Waylandコンポジター 設計書（公開版 v0.7）
+# Waylandコンポジター 設計書（公開版 v0.8）
+
+> **進捗メモ（v0.8）**: M4 の TTY 実機バックエンド（`libseat` + `libdrm` atomic/KMS + `gbm` + `EGL_PLATFORM_GBM_KHR` + `libinput` + `xkbcommon`）を `--backend tty`（または `--tty`）として実装した（`c_shim/tty_shim.c`）。あわせて `zxdg_output_manager_v1`（v3）と、compositor の 1 フレーム提示後に `wl_callback.done` を返す方式へのフレームコールバック延期を実装し、Waybar と Quickshell の両方が nested で正しく描画されることを画像で確認した。M4 の詳細と検証範囲・制約は §13 に記載する。
 
 > **進捗メモ（v0.6）**: M0（最小 global 公開）・M1（nested バックエンド＋GLES3 SHM 合成＋`xdg-shell`）・M2（コンテナツリー・モード状態機械・バネ物理・`xdg_popup`）に続き、**M3a（TOML 設定ファイルとライブリロード・`wlr-layer-shell` による背景／パネル配置・`wl_data_device` および `zwp_primary_selection` によるコピペ）**を完了した。M1 の記録は §9、M2 は §10、M3a の設計判断と検証結果は §11 に記載する。IME（text-input-v3 / input-method-v2）とサブサーフェス合成は M3b へ送る。
 
@@ -178,7 +180,7 @@ dmabuf が動かない環境や未対応フォーマットでも、SHM 経路だ
 - **画面出力**: `libdrm` の atomic modesetting で CRTC・コネクタ・プレーンを設定し、`gbm` のスワップバッファに対して EGL を初期化する。
 - **入力**: `libinput` のイベントを `xkbcommon` の状態機械へ通し、修飾キー状態と一緒にクライアントへ送る。
 
-evdev のキーコードを Wayland の `wl_keyboard.key` へ渡す際は **+8** する（X11 互換の歴史的約束）。
+キーコードの約束: libinput から来る evdev キーコード `key` は、そのままの値を Wayland の `wl_keyboard.key` に渡し、**サーバー／クライアントの xkbcommon 状態機械へ渡すときだけ +8** する（Wayland プロトコル上の `wl_keyboard.key` は XKB keycode − 8、つまり evdev キーコードそのもの）。以前の記述「`wl_keyboard.key` に +8 する」は誤りで、既存の nested 実装・`ts_keyboard_send_key` も evdev キーコードをそのまま `wl_keyboard_send_key` に送る実装になっている。
 コンポジターのキーバインド判定は xkbcommon で keysym へ変換したものを使い、一致したキーはクライアントへ転送しない（ただしクライアントが grab している場合の扱いは xkbcommon / プロトコル仕様に従う）。
 
 ### 4.3 黒画面・復帰不能を防ぐ対策
@@ -502,3 +504,51 @@ M3 を一度に実装すると検証対象が大きくなりすぎるため、�
   - 環境メモ: WSLg 上では fcitx5-mozc が `getsockopt(SO_PEERCRED)` でサーバーの `/proc/<pid>/exe` 実パスが `mozc_server` 自身であることを検証する。テスト用ディレクトリへのシンボリックリンク経由で起動すると実パスが `$FR/usr/lib/mozc/mozc_server` になり mozc クライアントが無通信で切断されるため、検証時は `/usr/lib/mozc/mozc_server` に実ファイルとして配置して確認した。
   - `dbus-run-session` は `XDG_RUNTIME_DIR` のパーミッションが `0700` 以外だと起動に失敗するため、テスト用の 0700 ディレクトリを専用に作成している。また初期 IM が `keyboard-us` から `Trigger Key` だけでは切り替わらない環境があるため、同じ D-Bus セッション内から `fcitx5-remote -s mozc` を実行して確実に切り替えている。
 - **回帰確認**: `--self-test --spawn-foot`（M2 相当）と `--m3-test --config <path>`（M3a 相当）はともに `[self-test] PASS`（exit 0）。`src/wm`・`src/config`・`src/anim` の `odin test` も全て成功している。
+
+
+---
+
+## 13. M4 実装の設計記録（TTY 実機バックエンド・外部バー／シェル互換）
+
+### 13.1 TTY バックエンド（`c_shim/tty_shim.c` / `c_shim/tty_shim.h`）
+
+- **起動方法**: `tessera --backend tty`（または `--tty`）。指定しない場合は従来どおり nested（既存 Wayland セッション内の窓）で起動する。`tessera --dry-run-tty` はモードセットを行わず、libseat・DRM コネクタ・udev input デバイスの検出状況を診断出力する（診断完了で exit 0）。
+- **セッションと権限（libseat）**: `libseat_open_seat` でシートを開き、`enable_seat` で active になるまで（最大 10 秒）ポーリングで待つ。active になる前には DRM／GBM／libinput の初期化を開始しない（タイムアウト時は exit コード付きで安全に終了）。DRM ノードは `libseat_open_device` 経由でのみ開き、入力デバイス（`libinput` の `open_restricted`）も同様に `libseat_open_device` で開く。`disable_seat`（VT 切替等）では即座に `libinput_suspend` を呼び、保持している GBM バッファの参照を返し、`libseat_disable_seat` で DRM master を手放す。`enable_seat` で `libinput_resume` と再 modeset（`modeset_done=0`・再描画要求）を行う。
+- **モード選択と atomic KMS**: 接続中（`DRM_MODE_CONNECTED`・モードあり）のコネクタを探し、希望解像度（未指定時は preferred モード）に合うモードを選ぶ。`drmModeGetCrtc` で元の CRTC 状態を保存（`saved_crtc`）し、終了時に `drmModeSetCrtc` で復元する。`DRM_CLIENT_CAP_ATOMIC` を有効化してプライマリプレーンのプロパティ ID（`FB_ID`/`CRTC_ID`/`SRC_*`/`CRTC_*`）を取得し、`drmModeAtomicCommit`（初回は `DRM_MODE_ATOMIC_ALLOW_MODESET`、以降は `DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT`）で提示する。`EBUSY` 等で nonblock コミットが拒否された場合はブロックコミットへフォールバックし、atomic が使えない環境では legacy `drmModeSetCrtc` へフォールバックする。
+- **GBM / EGL / GLES3**: `gbm_create_device(drm_fd)` の上に `gbm_surface_create`（`GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING`、ARGB8888 または XRGB8888）を作り、`eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, gbm, NULL)` → `eglInitialize` → `EGL_OPENGL_ES3_BIT` の config で `eglCreateContext` と `eglCreateWindowSurface` を作成する。表示時は `eglSwapBuffers` 後に `gbm_surface_lock_front_buffer` で BO をロックして `drmModeAddFB2`（BO ごとに FB キャッシュ）で提示する。
+- **バッファ寿命とページフリップ**: `page_flip_handler2` イベントで `flip_pending` をクリアし、表示中の `front_bo` 以外のロック済み BO を `gbm_surface_release_buffer` で GBM へ返す。`page_flip_pending` 中に新たな描画要求が来たら `needs_redraw=1` を立てるだけにし、フリップ完了後に再描画する。常に全画面を描き直す（damage tracking なし）。DRM fd への読み出しは `drmHandleEvent` で行い、16ms の redraw タイマーで保留描画とフリップ完了の取りこぼしを処理する。
+- **入力とキーボード**: `libinput_udev_create_context` を作り、`libseat_seat_name` で `libinput_udev_assign_seat` に割り当てる。キーイベントはサーバーの xkb キーマップから作った `xkb_state`（compositor 側のショートカット判定用）へ `key + 8` で流し、`wl_keyboard` へは evdev キーコード `key` を `ts_keyboard_send_key` で送る。ポインタの相対／絶対移動・ボタン・スクロール（`value120` 経由）は nested と同じフック（`ts_tty_hooks`）に流して共通のヒットテスト／フォーカス処理に乗せる。
+- **クリーンアップと VT／クラッシュ時の復帰**: 終了経路は① WM 終了キーバインド（`Ctrl+Alt+Q` に加え、従来の `Ctrl+Alt+Esc` / `Ctrl+Alt+Backspace`）、② `SIGINT`/`SIGTERM`（`ts_server_run_loop` の停止シグナルでループ脱出後に `ts_tty_destroy` を呼ぶ）、③ libseat のエラー／切断（ループ停止）の3系統。`ts_tty_destroy` は libinput を unref して入力を止め、EGL/GBM を破棄する前に保存した `saved_crtc` を `drmModeSetCrtc` で復元し、全 FB（`drmModeRmFB`）・BO・`mode_blob` を解放してから `libseat_close_seat` で master を返す。VT 切替は `Ctrl+Alt+F1..F12` で `libseat_switch_session` を呼ぶ。
+
+### 13.2 出力サイズの動的化と `zxdg_output_manager_v1`
+
+- `ts_server` に `out_w` / `out_h` と全 `wl_output` リソースを追跡するリスト（`output_resources`）を持たせ、TTY 起動時の実モード解像度や nested のリサイズに合わせて `wl_output.mode`・`zxdg_output_v1.logical_size`・layer-shell の 0 幅／高さ決定・最大化サイズ・positioner の親サイズを更新する（`ts_server_set_output_size`）。
+- `protocols/xdg-output-unstable-v1.xml`（v3）を同梱し、`zxdg_output_manager_v1` を `c_shim/xdg_output_shim.c` で実装した（Waybar・GTK4 等が出力名／論理サイズの取得に必要とする）。著作権表示は `THIRD_PARTY_NOTICES` に追加済み。
+
+### 13.3 Waybar / Quickshell の表示問題と恒久修正（フレームコールバックの延期）
+
+- **症状と切り分け**: Waybar は layer としてマップされる（1280x34）ものの画面に何も描かれず、Quickshell は正しく表示された。`wl_surface` に添付された SHM バッファとテクスチャを調べると文字ピクセルは含まれており、また一時的に赤単色で描くとその領域だけ正しく赤くなったため、配置や描画パイプラインではなく **フレームのタイミング（バッファのライフサイクル）** が原因と特定できた。
+- **原因**: 従来 `surface_handle_commit` が `commit` 処理内ですぐに `wl_callback_send_done` で `wl_surface.frame` コールバックを完了していた。このため GTK（Waybar）が `done` を受けて次のフレームへ直ちに再描画し、compositor が 8ms タイマーで画面を再描画する前に SHM バッファの中身が上書き（あるいはクリア）されてしまっていた。
+- **修正**: layer-shell の初期 configure 待ち／フォーカス外などの保留パスを除き、通常の `commit`（トップレベル・確定済み layer・サブサーフェス・IME ポップアップ）では `frame_cb_deferred` フラグを立てるだけにする。compositor が `redraw_callback` で実際にフレームを描画して `swap_buffers` を済ませた直後に `ts_server_complete_frame_callbacks` を呼び、commit からこのフレームで提示されるまでに集まった全 `wl_surface.frame` へ `done` を送る。これによりクライアントはコンポジタがそのバッファを取り込むまで次の描画を始められない。あわせて `--dump-at-ms` のフレーム保存は redraw 駆動に依存しない専用タイマー（250ms 間隔）でも行えるようにした。
+
+### 13.4 Waybar / Quickshell の検証結果（nested・WSLg 上）
+
+- テスト環境: Ubuntu 26.04.1 LTS（WSL2 / WSLg）、Waybar `0.15.0-1`、Quickshell `0.3.2ppa1`（`avengemedia/danklinux` PPA）。ライブラリは専用ディレクトリへ展開して `LD_LIBRARY_PATH` を分離し、tessera 本体のライブラリと混ぜないようにしている。
+- **Waybar 単独**: `layer=top`・`anchor=13`・`1280x34`・`#202833` 背景でマップされ、上端に時計（`18:25` 等）と CPU／メモリ表示が **目視・ピクセル検査の両方で正しく描画された**（フレームコールバック延期の効果で、それまで起きていた文字領域の欠落が解消）。
+- **Quickshell 単独**: 1 枚のみの `PanelWindow`（top・36px）で "Quickshell on tessera" が表示されたほか、top（`#2a3b4d`）と bottom（`#3b2a4d`）の 2 枚同時表示でもそれぞれの文字列（"Quickshell TOP bar - running on tessera" / "Quickshell BOTTOM bar - running on tessera"）が正しく描画された。
+- **Waybar＋Quickshell 同時**: Waybar（top・`#202833`）と Quickshell（bottom・`#3b2a4d`）を同時起動し、上段に Waybar の時計／CPU／メモリ、下段に Quickshell の文字列が **同時に表示されること** を保存した PPM 画像で確認した。終了・プロセス終了処理も正常でクラッシュはない。
+- **クリップボード（`data_shim.c`）**: selection offer をサーバー側で勝手に破棄せず（`data_offer` → `offer` → `selection` を送った後の offer の寿命はクライアント側に任せる）、フォーカス外の data device にも現在の selection offer を配るように調整した。これで Quickshell の Qt Wayland クライアント側が `QWaylandDataOffer` 破棄時に NULL 参照で SEGV する問題を解消し、かつ従来の `--m3-test`（クリップボード＆プライマリの送受信）も引き続き PASS する（`subsurface_screen_origin` のトップレベル親到達時の真偽値バグ 1 件も修正済み）。
+
+### 13.5 M4 の検証結果と未検証の範囲（重要）
+
+- **検証済み（WSL 環境）**:
+  - `libseat` / `libdrm` / `gbm` / `libinput` / `libudev` をリンクした `build.sh` 全体（C シム＋ Odin 本体＋テストクライアント）が **警告レベルのみでビルド成功** する。
+  - `--dry-run-tty` が動作し、WSL の仮想 DRM ノード（`/dev/dri/card0` だが接続コネクタ 0 個）と udev input デバイス数（0）を診断して正常終了（exit 0）する。
+  - `--backend tty` を実 DRM コネクタのない WSL 環境で実行すると、クラッシュせず安全に終了する（exit 1）。具体的には WSL の libseat では `enable_seat` が発火しないため 10 秒の有効化待ちでタイムアウト（code=-11）して終了する（座席が active になる構成でコネクタが無い場合は `no connected DRM output found`、code=-3 で終了する）。
+- **未検証（環境の物理制約）**: この開発・検証に使った WSL2 環境には実 DRM コネクタ（KMS）・`/dev/input` の物理入力デバイス・passwordless sudo が存在しないため、**実 TTY 上での modeset／GBM 画面表示・物理キーボード／マウス入力・VT 切替（`disable_seat`/`enable_seat`）・実機でのシグナル終了時の CRTC 復帰は未実測**である。したがって M4 は「TTY バックエンドの実装とビルド・診断・異常環境での安全終了確認完了」であり、**AMD／Intel の実機 TTY での動作確認と dmabuf（`zwp_linux_dmabuf_v1`）の実装は引き続き M4 の残課題**とする。
+- **回帰確認（すべて PASS）**:
+  - `--self-test --spawn-foot`（M2）: PASS（exit 0）
+  - `--m3-test --config ...`（M3a・ライブリロード／layer-shell／クリップボード）: PASS（exit 0）
+  - `--m3b-test`（擬似 IM・サブサーフェス）: PASS（exit 0）
+  - `--m3b-test --fcitx`（実 fcitx5＋mozc による日本語入力・変換候補窓描画）: PASS（exit 0）
+  - `odin test src/wm`（12 件）・`odin test src/config`（3 件）・`odin test src/anim`（2 件）: すべて PASS

@@ -278,13 +278,12 @@ static void surface_handle_commit(struct wl_client *client, struct wl_resource *
         if (sc->server->hooks.on_surface_committed) {
             sc->server->hooks.on_surface_committed(sc->server->user, sc->id, sc->current_w, sc->current_h, has_buf5);
         }
-        ts_flush_frame_callbacks(sc);
+        sc->frame_cb_deferred = 1;
         return;
     }
 
     /* Layer-shell initial commit gate: send first configure before accepting a buffer. */
     if (ts_layer_on_surface_commit(sc)) {
-        ts_flush_frame_callbacks(sc);
         ts_server_flush_clients(sc->server);
         return;
     }
@@ -311,7 +310,25 @@ static void surface_handle_commit(struct wl_client *client, struct wl_resource *
     if (sc->server->hooks.on_surface_committed) {
         sc->server->hooks.on_surface_committed(sc->server->user, sc->id, sc->current_w, sc->current_h, has_buf);
     }
-    ts_flush_frame_callbacks(sc);
+    sc->frame_cb_deferred = 1;
+}
+
+/* Called by the compositor after presenting a frame: complete frame callbacks
+   for every surface whose buffer was committed since the previous frame.
+   This prevents clients (GTK/Waybar/Qt) from reusing and overwriting an SHM
+   buffer before the compositor has uploaded its current contents. */
+void ts_server_complete_frame_callbacks(ts_server *s) {
+    if (!s) return;
+    ts_surface_ctx *sc;
+    int any = 0;
+    wl_list_for_each(sc, &s->surfaces, link) {
+        if (sc->frame_cb_deferred) {
+            sc->frame_cb_deferred = 0;
+            ts_flush_frame_callbacks(sc);
+            any = 1;
+        }
+    }
+    if (any) wl_display_flush_clients(s->display);
 }
 
 static void surface_handle_set_buffer_transform(struct wl_client *client, struct wl_resource *r, int32_t transform) {
@@ -468,7 +485,43 @@ static void output_release(struct wl_client *client, struct wl_resource *r) {
     wl_resource_destroy(r);
 }
 
+struct ts_output_entry {
+    struct wl_list link;
+    struct wl_resource *res;
+    struct wl_listener destroy_listener;
+    ts_server *srv;
+};
+
+static void output_entry_gone(struct wl_listener *l, void *data) {
+    (void)data;
+    struct ts_output_entry *oe = wl_container_of(l, oe, destroy_listener);
+    wl_list_remove(&oe->link);
+    free(oe);
+}
+
+
 static const struct wl_output_interface output_impl = { .release = output_release };
+
+static void send_output_props(ts_server *srv, struct wl_resource *r, uint32_t v) {
+    int32_t w = srv->out_w > 0 ? srv->out_w : 1280;
+    int32_t h = srv->out_h > 0 ? srv->out_h : 720;
+    wl_output_send_geometry(r, 0, 0, 340, 190, WL_OUTPUT_SUBPIXEL_UNKNOWN, "tessera", "output", WL_OUTPUT_TRANSFORM_NORMAL);
+    wl_output_send_mode(r, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, w, h, 60000);
+    if (v >= 2) wl_output_send_scale(r, 1);
+    if (v >= 4) wl_output_send_name(r, "tessera-0");
+    wl_output_send_done(r);
+}
+
+void ts_server_set_output_size(ts_server *s, int32_t w, int32_t h) {
+    if (!s || w <= 0 || h <= 0) return;
+    s->out_w = w;
+    s->out_h = h;
+    struct ts_output_entry *oe;
+    wl_list_for_each(oe, &s->output_resources, link) {
+        send_output_props(s, oe->res, wl_resource_get_version(oe->res));
+    }
+    ts_server_flush_clients(s);
+}
 
 static void output_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     ts_server *srv = (ts_server *)data;
@@ -476,10 +529,15 @@ static void output_bind(struct wl_client *client, void *data, uint32_t version, 
     struct wl_resource *r = wl_resource_create(client, &wl_output_interface, v, id);
     if (!r) return;
     wl_resource_set_implementation(r, &output_impl, NULL, NULL);
-    wl_output_send_geometry(r, 0, 0, 340, 190, WL_OUTPUT_SUBPIXEL_UNKNOWN, "tessera", "virtual", WL_OUTPUT_TRANSFORM_NORMAL);
-    wl_output_send_mode(r, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, 1280, 720, 60000);
-    if (v >= 2) wl_output_send_scale(r, 1);
-    wl_output_send_done(r);
+    struct ts_output_entry *oe = calloc(1, sizeof(*oe));
+    if (oe) {
+        oe->res = r;
+        oe->srv = srv;
+        oe->destroy_listener.notify = output_entry_gone;
+        wl_resource_add_destroy_listener(r, &oe->destroy_listener);
+        wl_list_insert(&srv->output_resources, &oe->link);
+    }
+    send_output_props(srv, r, v);
     if (srv && !srv->output_resource) srv->output_resource = r;
 }
 
@@ -931,6 +989,9 @@ ts_server *ts_server_create(const char *socket_name, char *out_socket, size_t ou
     wl_list_init(&s->seat_clients);
     wl_list_init(&s->data_devices);
     wl_list_init(&s->data_sources);
+    wl_list_init(&s->output_resources);
+    s->out_w = 1280;
+    s->out_h = 720;
 
     const char *sock = NULL;
     if (socket_name && socket_name[0]) {
@@ -966,7 +1027,7 @@ ts_server *ts_server_create(const char *socket_name, char *out_socket, size_t ou
     }
     g_active_server = s;
 
-    if (ts_xdg_init(s) != 0 || ts_data_device_init(s) != 0 || ts_layer_shell_init(s) != 0 || ts_ime_init(s) != 0) {
+    if (ts_xdg_init(s) != 0 || ts_data_device_init(s) != 0 || ts_layer_shell_init(s) != 0 || ts_ime_init(s) != 0 || ts_xdg_output_init(s) != 0) {
         wl_display_destroy(display);
         free(s);
         return NULL;

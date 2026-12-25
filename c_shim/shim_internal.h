@@ -39,6 +39,7 @@ typedef struct ts_surface_ctx {
     int32_t has_buffer;
 
     struct wl_resource **frame_cbs;
+    int frame_cb_deferred;
     size_t frame_len;
     size_t frame_cap;
 
@@ -98,6 +99,8 @@ struct ts_server {
     struct wl_list data_sources;                   /* list of struct ts_data_source (link) */
 
     struct wl_resource *output_resource;
+    int32_t out_w, out_h;
+    struct wl_list output_resources; /* list of struct ts_output_entry */
 
     struct wl_list seat_clients;
     struct wl_list surfaces;
@@ -178,6 +181,7 @@ struct ts_mime_item {
 };
 
 int ts_data_device_init(ts_server *s);
+int ts_xdg_output_init(ts_server *s);
 void ts_data_device_on_keyboard_focus(ts_server *s, ts_surface_ctx *focused_sc);
 void ts_data_device_on_client_destroyed(ts_server *s, struct wl_client *client);
 

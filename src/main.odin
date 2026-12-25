@@ -58,6 +58,7 @@ Window_Item :: struct {
 App :: struct {
     server:        rawptr,
     nested:        rawptr,
+    is_tty:        bool,
     renderer:      ^render.Renderer,
     out_w:         i32,
     out_h:         i32,
@@ -130,6 +131,22 @@ focus_window :: proc(id: u64) {
         }
     }
 }
+
+request_redraw :: proc() {
+    if use_tty {
+        shim.ts_tty_request_redraw()
+    } else if app.nested != nil {
+        shim.ts_nested_request_redraw(app.nested)
+    }
+}
+
+mod_active :: proc(which: c.int) -> bool {
+    if use_tty do return shim.ts_tty_mod_active(which) != 0
+    if app.nested != nil do return shim.ts_nested_mod_active(app.nested, which) != 0
+    return false
+}
+
+use_tty: bool
 
 // --- Pure layout bridge via container tree ---
 
@@ -210,7 +227,7 @@ set_spring_targets_for_all :: proc() {
         }
     }
     app.springs_dirty = true
-    shim.ts_nested_request_redraw(app.nested)
+    request_redraw()
 }
 
 apply_layout :: proc() {
@@ -296,14 +313,14 @@ on_surface_committed :: proc "c" (user: rawptr, surface_id: u64, width: i32, hei
         } else {
             w.record.has_buffer = false
         }
-        shim.ts_nested_request_redraw(app.nested)
+        request_redraw()
         return
     }
     if w.is_ime_popup {
         w.record.state = .Input_Popup
         w.record.has_buffer = (has_buffer != 0)
         w.needs_upload = true
-        shim.ts_nested_request_redraw(app.nested)
+        request_redraw()
         return
     }
     if w.is_layer {
@@ -317,7 +334,7 @@ on_surface_committed :: proc "c" (user: rawptr, surface_id: u64, width: i32, hei
                 apply_layout()
             }
         }
-        shim.ts_nested_request_redraw(app.nested)
+        request_redraw()
         return
     }
     if has_buffer != 0 {
@@ -364,7 +381,7 @@ on_surface_destroyed :: proc "c" (user: rawptr, surface_id: u64) {
             focus_window(next_id)
         }
         apply_layout()
-        shim.ts_nested_request_redraw(app.nested)
+        request_redraw()
         fmt.printf("[tessera] surface removed: id=%d\n", surface_id)
     }
 }
@@ -407,7 +424,7 @@ on_sub_created :: proc "c" (user: rawptr, surface_id: u64, parent_id: u64, x: i3
     w.sub_x = x
     w.sub_y = y
     fmt.printf("[tessera] subsurface created: id=%d parent=%d pos=(%d,%d)\n", surface_id, parent_id, x, y)
-    shim.ts_nested_request_redraw(app.nested)
+    request_redraw()
 }
 
 on_sub_position :: proc "c" (user: rawptr, surface_id: u64, x: i32, y: i32) {
@@ -416,7 +433,7 @@ on_sub_position :: proc "c" (user: rawptr, surface_id: u64, x: i32, y: i32) {
     if w == nil do return
     w.sub_x = x
     w.sub_y = y
-    shim.ts_nested_request_redraw(app.nested)
+    request_redraw()
 }
 
 on_sub_destroyed :: proc "c" (user: rawptr, surface_id: u64) {
@@ -432,7 +449,7 @@ on_sub_destroyed :: proc "c" (user: rawptr, surface_id: u64) {
             break
         }
     }
-    shim.ts_nested_request_redraw(app.nested)
+    request_redraw()
 }
 
 on_ime_popup_created :: proc "c" (user: rawptr, surface_id: u64) {
@@ -444,7 +461,7 @@ on_ime_popup_created :: proc "c" (user: rawptr, surface_id: u64) {
             w.is_toplevel = false
         }
     }
-    shim.ts_nested_request_redraw(app.nested)
+    request_redraw()
 }
 
 on_ime_cursor_rect :: proc "c" (user: rawptr, surface_id: u64, x: i32, y: i32, w: i32, h: i32) {
@@ -456,7 +473,7 @@ on_ime_cursor_rect :: proc "c" (user: rawptr, surface_id: u64, x: i32, y: i32, w
             it.ime_rx, it.ime_ry, it.ime_rw, it.ime_rh = x, y, w, h
         }
     }
-    shim.ts_nested_request_redraw(app.nested)
+    request_redraw()
 }
 
 on_layer_created :: proc "c" (user: rawptr, surface_id: u64, layer: u32, ns: cstring) {
@@ -485,7 +502,7 @@ on_layer_state :: proc "c" (user: rawptr, surface_id: u64, w: u32, h: u32, ancho
     it.layer_kbd = kbd_interactive
     apply_layout()
     update_layer_rect_only(it)
-    shim.ts_nested_request_redraw(app.nested)
+    request_redraw()
 }
 
 update_layer_rect_only :: proc(w: ^Window_Item) {
@@ -536,7 +553,7 @@ on_layer_need_configure :: proc "c" (user: rawptr, surface_id: u64) {
 on_layer_destroyed :: proc "c" (user: rawptr, surface_id: u64) {
     context = runtime.default_context()
     fmt.printf("[tessera] layer destroyed: id=%d\n", surface_id)
-    shim.ts_nested_request_redraw(app.nested)
+    request_redraw()
 }
 
 // --- XDG hooks ---
@@ -632,7 +649,7 @@ on_popup_destroyed :: proc "c" (user: rawptr, surface_id: u64) {
         it.record.has_buffer = false
         it.record.state = .Created
     }
-    shim.ts_nested_request_redraw(app.nested)
+    request_redraw()
 }
 
 // --- Nested hooks & M2 modal / spring operations ---
@@ -671,7 +688,7 @@ apply_cfg_to_app :: proc(c: config.Config) {
     app.master_ratio = c.master_ratio
     app.layout_kind = layout_kind_from_cfg(c.layout_style)
     apply_layout()
-    shim.ts_nested_request_redraw(app.nested)
+    request_redraw()
 }
 
 config_mtime_ns :: proc(path: string) -> i64 {
@@ -775,7 +792,12 @@ nested_on_key :: proc "c" (user: rawptr, key: u32, state: u32, time_ms: u32, key
     context = runtime.default_context()
     is_press := state == 1 // WL_KEYBOARD_KEY_STATE_PRESSED
 
-    mod_down := app.alt_down || (app.cfg.mod_key == .Super && (app.super_down || shim.ts_nested_mod_active(app.nested, 1) != 0))
+    if is_press && app.ctrl_down && app.alt_down && (keysym == 0x71 || keysym == 0x51) {
+        fmt.println("[tessera] Ctrl+Alt+Q: clean shutdown")
+        shim.ts_server_stop(app.server)
+        return
+    }
+    mod_down := app.alt_down || (app.cfg.mod_key == .Super && (app.super_down || mod_active(1)))
     action := wm.resolve_mode_binding(keysym, app.mode, mod_down, app.shift_down)
     // Custom spawn binding (e.g. Super+Return overridden or alternate key from [[bindings]])
     if is_press && mod_down && app.cfg.has_spawn_bind && keysym == app.cfg.spawn_key {
@@ -818,7 +840,7 @@ handle_wm_action :: proc(action: wm.Action_Kind) {
         case .Focus_Down:  dir = .Down
         }
         focus_window(wm.focus_in_direction(ids[:n], rects[:n], app.focused_id, dir))
-        shim.ts_nested_request_redraw(app.nested)
+        request_redraw()
     case .Toggle_Monocle:
         app.layout_kind = app.layout_kind == .Monocle ? .Master_Stack : .Monocle
         app.cfg.layout_style = cfg_style_from_kind(app.layout_kind)
@@ -832,11 +854,11 @@ handle_wm_action :: proc(action: wm.Action_Kind) {
     case .Enter_Move_Mode:
         app.mode = .Move_Resize
         fmt.println("[tessera] mode: Move_Resize (hjkl/arrows: move, Shift+hjkl: resize, Esc/Alt+R: exit)")
-        shim.ts_nested_request_redraw(app.nested)
+        request_redraw()
     case .Exit_Move_Mode:
         app.mode = .Normal
         fmt.println("[tessera] mode: Normal")
-        shim.ts_nested_request_redraw(app.nested)
+        request_redraw()
     case .Move_Focused_Left, .Move_Focused_Right, .Move_Focused_Up, .Move_Focused_Down:
         if app.focused_id != 0 {
             dir: wm.Focus_Move = .Left
@@ -897,7 +919,7 @@ focus_step :: proc(dir: wm.Focus_Move) {
         }
     }
     apply_layout()
-    shim.ts_nested_request_redraw(app.nested)
+    request_redraw()
 }
 
 nested_on_mods :: proc "c" (user: rawptr, depressed: u32, latched: u32, locked: u32, group: u32, alt_down: u32, ctrl_down: u32, shift_down: u32) {
@@ -905,7 +927,7 @@ nested_on_mods :: proc "c" (user: rawptr, depressed: u32, latched: u32, locked: 
     app.alt_down = alt_down != 0
     app.ctrl_down = ctrl_down != 0
     app.shift_down = shift_down != 0
-    app.super_down = shim.ts_nested_mod_active(app.nested, 1) != 0
+    app.super_down = mod_active(1)
     // Do not pass Mod to clients when a compositor binding consumes it
     if app.mode != .Move_Resize {
         shim.ts_keyboard_send_modifiers(app.server, depressed, latched, locked, group)
@@ -1101,7 +1123,7 @@ nested_on_ptr_button :: proc "c" (user: rawptr, button: u32, state: u32, time_ms
         if hit != 0 {
             if hw := find_item(hit); hw != nil && !hw.is_popup && !hw.is_ime_popup {
                 focus_window(root_surface_id(hit))
-                shim.ts_nested_request_redraw(app.nested)
+                request_redraw()
             }
         }
     }
@@ -1120,7 +1142,8 @@ nested_on_ptr_axis :: proc "c" (user: rawptr, axis: u32, value120: i32, time_ms:
 redraw_callback :: proc "c" (user: rawptr) -> c.int {
     context = runtime.default_context()
     r := app.renderer
-    if r == nil || app.nested == nil do return 0
+    if r == nil do return 0
+    if !use_tty && app.nested == nil do return 0
 
     // Advance springs using elapsed wall-clock time since previous frame
     now_ms := u32(time_ms_now())
@@ -1132,7 +1155,8 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
     app.last_frame_ms = now_ms
     spring_running := step_springs(elapsed_s)
 
-    shim.ts_nested_make_current(app.nested)
+    if use_tty do shim.ts_tty_make_current()
+    else do shim.ts_nested_make_current(app.nested)
 
     // Upload pending SHM buffers into per-surface textures before drawing
     for i in 0..<app.win_count {
@@ -1255,11 +1279,19 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
         }
     }
 
-    shim.ts_nested_swap_buffers(app.nested)
+    if use_tty {
+        if shim.ts_tty_swap_buffers() != 0 {
+            request_redraw()
+        }
+    } else {
+        shim.ts_nested_swap_buffers(app.nested)
+    }
+    shim.ts_server_complete_frame_callbacks(app.server)
+    shim.ts_server_flush_clients(app.server)
 
     // Keep scheduling frames while springs are settling
     if spring_running || app.springs_dirty {
-        shim.ts_nested_request_redraw(app.nested)
+        request_redraw()
     }
     return 0
 }
@@ -1267,6 +1299,18 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
 import "core:time"
 time_ms_now :: proc() -> i64 {
     return time.to_unix_nanoseconds(time.now()) / 1000000
+}
+
+dump_frame_timer_cb :: proc "c" (data: rawptr) -> c.int {
+    context = runtime.default_context()
+    if dump_frame_saved do return 1
+    if now_since_start_ms() >= dump_at_ms {
+        if save_frontbuffer_ppm(dump_frame_path) {
+            dump_frame_saved = true
+            return 1
+        }
+    }
+    return 0
 }
 
 start_ms: i64
@@ -1324,7 +1368,7 @@ on_popup_repositioned :: proc "c" (user: rawptr, surface_id: u64, x: i32, y: i32
         it.record.pending_w = w
         it.record.pending_h = h
         fmt.printf("[tessera] popup repositioned: id=%d rel=(%d,%d) %dx%d\n", surface_id, x, y, w, h)
-        shim.ts_nested_request_redraw(app.nested)
+        request_redraw()
     }
 }
 
@@ -1368,29 +1412,59 @@ main :: proc() {
         }
     }
 
-    nested := shim.ts_nested_create(1280, 720, "tessera (nested)")
-    if nested == nil {
-        fmt.eprintln("error: failed to connect to parent Wayland compositor. Set WAYLAND_DISPLAY and XDG_RUNTIME_DIR correctly (for WSLg: XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir).")
-        os.exit(1)
+    backend_arg := ""
+    dry_run_tty := false
+    for i in 0..<len(args) {
+        if args[i] == "--backend" && i + 1 < len(args) {
+            backend_arg = args[i+1]
+        } else if args[i] == "--tty" {
+            backend_arg = "tty"
+        } else if args[i] == "--dry-run-tty" {
+            dry_run_tty = true
+        }
+    }
+    if backend_arg == "tty" { use_tty = true }
+    if dry_run_tty {
+        rc := shim.ts_tty_dry_run(0, 0)
+        fmt.printf("[tty dry-run] rc=%d\n", rc)
+        os.exit(rc == 0 ? 0 : 1)
+    }
+
+    nested: rawptr = nil
+    out_w, out_h: i32 = 1280, 720
+    if use_tty {
+        rc := shim.ts_tty_open(0, 0, &out_w, &out_h)
+        if rc != 0 {
+            fmt.eprintf("error: tty backend init failed (code=%d). Run from a TTY with seatd/logind session and DRM access.\n", rc)
+            os.exit(1)
+        }
+    } else {
+        nested = shim.ts_nested_create(1280, 720, "tessera (nested)")
+        if nested == nil {
+            fmt.eprintln("error: failed to connect to parent Wayland compositor. Set WAYLAND_DISPLAY and XDG_RUNTIME_DIR correctly (for WSLg: XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir), or run with --backend tty.")
+            os.exit(1)
+        }
     }
     app.nested = nested
-    app.out_w = 1280
-    app.out_h = 720
+    app.is_tty = use_tty
+    app.out_w = out_w
+    app.out_h = out_h
     app.layout_kind = .Master_Stack
     app.mode = .Normal
     app.master_ratio = 0.58
     app.gap = 8
     app.auto_spawn_foot = auto_foot || initial_foot
     wm.tree_init(&app.tree)
-    // Position springs: stiffness 260 damping 30 (~zeta 0.93, minimal overshoot); size springs softer
     _ = anim.make_spring(0)
 
     app.server = shim.ts_server_create(socket_name_arg, &socket_buf[0], c.size_t(len(socket_buf)))
     if app.server == nil {
         fmt.eprintln("error: failed to create Wayland server socket")
-        shim.ts_nested_destroy(nested)
+        if use_tty do shim.ts_tty_destroy()
+        else do shim.ts_nested_destroy(nested)
         os.exit(1)
     }
+    shim.ts_server_set_output_size(app.server, out_w, out_h)
     app.socket_name = socket_buf
 
     sock_str := string(cstring(&socket_buf[0]))
@@ -1439,8 +1513,10 @@ main :: proc() {
     }
     shim.ts_server_set_ime_hooks(app.server, &ime_hooks, nil)
     shim.ts_server_set_sighup_callback(app.server, reload_config_cb, nil)
+    if dump_frame_path != "" {
+        shim.ts_server_add_timer(app.server, 250, dump_frame_timer_cb, nil)
+    }
 
-    // Configuration file: explicit --config > $XDG_CONFIG_HOME/... > ~/.config/... > /etc/xdg/...
     init_path := cfg_arg
     if init_path == "" do init_path = resolve_default_config_path()
     if init_path != "" {
@@ -1457,28 +1533,47 @@ main :: proc() {
         apply_cfg_to_app(app.cfg)
     }
 
-    nested_hooks := shim.Nested_Hooks{
-        on_resize         = nested_on_resize_cb,
-        on_close          = nested_on_close,
-        on_key            = nested_on_key,
-        on_modifiers      = nested_on_mods,
-        on_pointer_motion = nested_on_ptr_motion,
-        on_pointer_button = nested_on_ptr_button,
-        on_pointer_axis   = nested_on_ptr_axis,
-        on_frame_done     = nil,
-    }
-    shim.ts_nested_attach_hooks(nested, &nested_hooks, nil, app.server)
-
-    if rc := shim.ts_nested_init_egl(nested); rc != 0 {
-        fmt.eprintf("error: EGL/GLES3 initialization failed (code=%d). Mesa EGL and GLES3 are required.\n", rc)
-        shim.ts_server_destroy(app.server)
-        shim.ts_nested_destroy(app.nested)
-        os.exit(1)
+    if use_tty {
+        tty_hooks := shim.Tty_Hooks{
+            on_resize         = nested_on_resize_cb,
+            on_close          = nested_on_close,
+            on_key            = nested_on_key,
+            on_modifiers      = nested_on_mods,
+            on_pointer_motion = nested_on_ptr_motion,
+            on_pointer_button = nested_on_ptr_button,
+            on_pointer_axis   = nested_on_ptr_axis,
+        }
+        shim.ts_tty_attach_hooks(&tty_hooks, nil, app.server)
+        if rc := shim.ts_tty_init_egl(); rc != 0 {
+            fmt.eprintf("error: TTY EGL/GBM initialization failed (code=%d)\n", rc)
+            shim.ts_tty_destroy()
+            shim.ts_server_destroy(app.server)
+            os.exit(1)
+        }
+    } else {
+        nested_hooks := shim.Nested_Hooks{
+            on_resize         = nested_on_resize_cb,
+            on_close          = nested_on_close,
+            on_key            = nested_on_key,
+            on_modifiers      = nested_on_mods,
+            on_pointer_motion = nested_on_ptr_motion,
+            on_pointer_button = nested_on_ptr_button,
+            on_pointer_axis   = nested_on_ptr_axis,
+            on_frame_done     = nil,
+        }
+        shim.ts_nested_attach_hooks(nested, &nested_hooks, nil, app.server)
+        if rc := shim.ts_nested_init_egl(nested); rc != 0 {
+            fmt.eprintf("error: EGL/GLES3 initialization failed (code=%d). Mesa EGL and GLES3 are required.\n", rc)
+            shim.ts_server_destroy(app.server)
+            shim.ts_nested_destroy(nested)
+            os.exit(1)
+        }
     }
 
     r, ok := render.init()
     if !ok {
         fmt.eprintln("error: GLES3 shader program initialization failed")
+        if use_tty do shim.ts_tty_destroy()
         os.exit(1)
     }
     app.renderer = r
@@ -1487,15 +1582,21 @@ main :: proc() {
         render.deinit(app.renderer)
         delete(app.pixel_buf)
         shim.ts_server_destroy(app.server)
-        shim.ts_nested_destroy(app.nested)
+        if use_tty do shim.ts_tty_destroy()
+        else do shim.ts_nested_destroy(app.nested)
     }
 
-    // Initial draw so the nested window paints its background immediately
     redraw_callback(nil)
-
-    if rc := shim.ts_nested_start_loop_integrations(nested, app.server, redraw_callback, nil); rc != 0 {
-        fmt.eprintf("error: failed to integrate nested loop (rc=%d)\n", rc)
-        os.exit(1)
+    if use_tty {
+        if rc := shim.ts_tty_start_loop_integrations(app.server, redraw_callback, nil); rc != 0 {
+            fmt.eprintf("error: failed to integrate tty loop (rc=%d)\n", rc)
+            os.exit(1)
+        }
+    } else {
+        if rc := shim.ts_nested_start_loop_integrations(nested, app.server, redraw_callback, nil); rc != 0 {
+            fmt.eprintf("error: failed to integrate nested loop (rc=%d)\n", rc)
+            os.exit(1)
+        }
     }
 
     if app.auto_spawn_foot {
@@ -1509,11 +1610,20 @@ main :: proc() {
         shim.ts_server_add_timer(app.server, 1500, m3b_self_test_cb, nil)
     }
 
+    if use_tty {
+        fmt.println("tessera M4 tty server running.")
+    } else {
+        fmt.println("tessera M2 nested server running.")
+    }
     fmt.println("tessera M2 nested server running.")
     fmt.println("  Alt+Enter: spawn foot | Alt+Q: close | Alt+J/K or Arrows: focus | Alt+M: monocle | Alt+B: BSP")
     fmt.println("  Alt+R: Move/Resize mode (hjkl/arrows move, Shift+hjkl resize, Esc exits)")
     fmt.printf("  From another terminal: WAYLAND_DISPLAY=%s foot\n", sock_str)
+    if use_tty {
+        fmt.println("  Ctrl+Alt+Q (or Ctrl+Alt+Esc/Backspace): exit cleanly and restore TTY | Ctrl+Alt+F1..F12: switch VT")
+    }
     shim.ts_server_run_loop(app.server)
+    if use_tty do shim.ts_tty_destroy()
     if app.self_test_failed {
         os.exit(1)
     }
@@ -1523,8 +1633,9 @@ nested_on_resize_cb :: proc "c" (user: rawptr, w: i32, h: i32) {
     context = runtime.default_context()
     app.out_w = w
     app.out_h = h
+    if app.server != nil do shim.ts_server_set_output_size(app.server, w, h)
     apply_layout()
-    shim.ts_nested_request_redraw(app.nested)
+    request_redraw()
 }
 
 auto_spawn_once_cb :: proc "c" (user: rawptr) -> c.int {
@@ -1532,7 +1643,7 @@ auto_spawn_once_cb :: proc "c" (user: rawptr) -> c.int {
     if app.auto_spawn_foot {
         spawn_terminal()
         app.auto_spawn_foot = false
-        shim.ts_nested_request_redraw(app.nested)
+        request_redraw()
     }
     return 1 // timer helper only reschedules when callback returns 0
 }

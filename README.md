@@ -7,8 +7,8 @@
 - 言語・描画: **Odin** ＋ **OpenGL ES 3（GLSL ES 3.00）**（C シム最小限併用）
 - 設計の正本: [`DESIGN.md`](./DESIGN.md)
 
-> **Status: M3b（IME・サブサーフェス合成）完了 — まだ開発初期**
-> 既存の Wayland セッション内に `tessera` の窓を開き、その中で複数の `foot` がマスター／スタック・BSP・モノクルのツリー配置で並び、スプリングによる位置・サイズ補間・モード操作・ポップアップ表示に加えて、TOML 設定ファイルのライブリロード、layer-shell（外部パネル・壁紙）、クリップボードとプライマリセレクションによるコピペ、サブサーフェス合成、`text-input-v3` ＋ `input-method-v2` による fcitx5 日本語入力が動く段階です。**日常の実用環境で使える状態ではありません**（TTY/DRM 実機バックエンド、dmabuf、XWayland は未実装）。
+> **Status: M4（TTY バックエンド実装・ビルド／診断確認済み、実機未検証）＋ Waybar・Quickshell 対応 — まだ開発初期**
+> 既存の Wayland セッション内に `tessera` の窓を開き、その中で複数の `foot` がマスター／スタック・BSP・モノクルのツリー配置で並び、スプリングによる位置・サイズ補間・モード操作・ポップアップ表示に加えて、TOML 設定ファイルのライブリロード、layer-shell（外部パネル・壁紙）、クリップボードとプライマリセレクションによるコピペ、サブサーフェス合成、`text-input-v3` ＋ `input-method-v2` による fcitx5 日本語入力が動く段階です。**日常の実用環境で使える状態ではありません**。`--backend tty` による TTY 直接起動（libseat + DRM atomic + GBM + libinput）を実装しましたが、開発環境が WSL（実 DRM コネクタ・物理入力なし）のため **実機 TTY 上の動作は未検証**です。dmabuf・XWayland も未実装です。
 
 ---
 
@@ -49,6 +49,9 @@ It does **not** use `wlroots` or `Smithay`: protocol semantics, SHM surface mana
 | Move/Resize | `Shift+H` / `Shift+L` (or arrows) | Shrink / grow horizontal split (`master_ratio` in Master_Stack) |
 | Move/Resize | `Shift+K` / `Shift+J` (or arrows) | Grow / shrink vertical split |
 | Move/Resize | `Esc` / `Enter` / `Alt+R` | Exit `Move_Resize` mode (back to cyan border) |
+| 共通（nested / TTY） | `Ctrl+Alt+Q` | コンポジターを終了（TTY では CRTC・VT を復帰） |
+| 共通（TTY のみ） | `Ctrl+Alt+Esc` / `Ctrl+Alt+Backspace` | 緊急終了（CRTC・VT 復帰） |
+| 共通（TTY のみ） | `Ctrl+Alt+F1`〜`F12` | `libseat_switch_session` で VT セッション切替 |
 
 ### Automated self-test
 
@@ -100,7 +103,12 @@ Arch Linux での依存導入例:
 
 ```bash
 sudo pacman -S --needed base-devel clang pkgconf wayland wayland-protocols \
-  libdrm mesa libxkbcommon
+  libdrm mesa libxkbcommon seatd libinput libudev
+
+# Debian / Ubuntu 系のビルド依存例:
+# sudo apt install build-essential clang pkgconf wayland-protocols libwayland-dev \
+#   libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev libxkbcommon-dev \
+#   libseat-dev libinput-dev libudev-dev foot waybar
 
 # 動作確認用クライアント
 sudo pacman -S --needed foot wayland-utils
@@ -193,6 +201,31 @@ M3b の対応内容：
 - **日本語 IME（`c_shim/ime_shim.c`）**: `zwp_text_input_manager_v3`／`zwp_text_input_v3`（`enable`・`disable`・周辺テキスト・カーソル矩形・`commit`／`done`）、`zwp_input_method_v2`（`activate`／`deactivate`／`done`、`grab_keyboard` によるキー委譲、サーバーが送った `done` 数と一致する serial の `commit` のみ適用）、`zwp_virtual_keyboard_v1`（IM 側で処理しないキーを仮想キーボード経由でアプリへ返す経路。サーバーのキーマップを共有）、`zwp_input_popup_surface_v2`（IME ポップアップサーフェスをカーソル矩形の下に配置して描画）。
 - `wl_buffer` の破棄リスナーを追加し、クライアントが破棄済みのバッファを `current_buffer` が指し続けてクラッシュしないように修正しています。
 
+### TTY バックエンドでの実行（`--backend tty`、実機未検証）
+
+実機の TTY コンソール（`chvt` で切り替えた VT 上）から直接起動する場合：
+
+```bash
+# 事前に診断のみ実行（modeset せず、seat / DRM コネクタ / udev input の認識状況を表示）
+./build/tessera --dry-run-tty
+
+# seatd（または logind）が動いているユーザー権限のセッションで起動
+./build/tessera --backend tty
+```
+
+- 権限の取得には `libseat`（`seatd` または `logind`）を使います。`seatd` を使う場合は `sudo systemctl enable --now seatd` などで起動し、ユーザーが `seat` グループに属している必要があります。
+- 終了・復帰: `Ctrl+Alt+Q`（または `Ctrl+Alt+Esc` / `Ctrl+Alt+Backspace`）・`Ctrl+C`（SIGINT）で通常終了し、保存しておいた CRTC 状態と VT を復帰します。VT 切替は `Ctrl+Alt+F1`〜`F12`、別 VT へ移動すると libseat 経由で入力と DRM master を解放し、戻ってくると再取得して再描画します。
+- **現在の検証範囲**: WSL 環境でビルド・`--dry-run-tty`・接続コネクタなしでの安全なエラー終了（exit 1）まで確認しています。**実機 KMS 画面表示・物理入力・VT 切替は未検証**なので、実験は表示を失っても切り戻せる環境（SSH からの強制終了・別 VT）で行ってください。
+
+### 外部バー・シェルの動作確認（Waybar / Quickshell）
+
+nested 起動後、公開された `WAYLAND_DISPLAY` に向けて起動できます。両方とも `zxdg_output_manager_v1`（v3）と layer-shell・xdg-decoration 経路で動作し、バーの文字・背景が正しく表示されます（Quickshell の Qt Wayland 側のクリップボード破棄クラッシュも修正済み）。
+
+```bash
+WAYLAND_DISPLAY=tessera-0 waybar
+WAYLAND_DISPLAY=tessera-0 quickshell -p /path/to/shell.qml
+```
+
 ## ロードマップの要約
 
 | 段階 | 目標 |
@@ -202,7 +235,7 @@ M3b の対応内容：
 | M2 | コンテナツリー・モード操作・バネ物理の統合・ポップアップ表示（現在ここ・完了） |
 | M3a | TOML 設定とライブリロード・layer-shell・コピペ（data-device / primary-selection）（完了） |
 | M3b | 日本語 IME（text-input-v3 / input-method-v2 / virtual-keyboard-v1、fcitx5＋mozc 検証済み）・サブサーフェス合成（現在ここ・完了） |
-| M4 | TTY 実機バックエンド（libseat + DRM + GBM）・dmabuf・公開用整備 |
+| M4 | TTY 実機バックエンド（libseat + DRM + GBM + libinput）実装・`--backend tty`（現在ここ。実機 KMS 検証・dmabuf・公開用整備は残課題） |
 | M5 | 2パスシェーダー・空間カメラ・複数タイルルールの本実装 |
 
 詳細は [`DESIGN.md`](./DESIGN.md) を参照してください。

@@ -167,14 +167,20 @@ static struct ts_data_source *get_source_slot(ts_server *s, int is_primary) {
     return is_primary ? s->primary_source : s->selection_source;
 }
 
+static int device_client_has_focus(ts_server *s, struct ts_device_entry *de) {
+    if (s->kb_focus_id == 0) return 0;
+    ts_surface_ctx *sc = ts_server_find_surface(s, s->kb_focus_id);
+    return sc && sc->wl_res && wl_resource_get_client(sc->wl_res) == wl_resource_get_client(de->res);
+}
+
 static void send_selection_to_device(struct ts_device_entry *de) {
     ts_server *s = de->server;
     struct ts_data_source *src = get_source_slot(s, de->is_primary);
 
-    if (de->current_offer) {
-        wl_resource_destroy(de->current_offer);
-        de->current_offer = NULL;
-    }
+    /* Never destroy offers on the server side; the client owns their lifecycle.
+       Broadcast selection offers to data devices (non-focused clients may also
+       query clipboard state or act as clipboard utilities without a surface). */
+    (void)device_client_has_focus;
 
     struct wl_client *owner = de->is_primary ? s->primary_client : s->selection_client;
     struct wl_client *dclient = wl_resource_get_client(de->res);
@@ -242,10 +248,7 @@ static void device_set_selection(struct wl_client *client, struct wl_resource *r
     struct ts_device_entry *it;
     wl_list_for_each(it, &s->data_devices, link) {
         if (it->is_primary != is_primary) continue;
-        if (src && wl_resource_get_client(it->res) == client) {
-            if (it->current_offer) { wl_resource_destroy(it->current_offer); it->current_offer = NULL; }
-            continue;
-        }
+        if (src && wl_resource_get_client(it->res) == client) continue;
         send_selection_to_device(it);
     }
     if (s->data_hooks.on_selection_changed) {
@@ -362,7 +365,15 @@ void ts_data_device_on_client_destroyed(ts_server *s, struct wl_client *client) 
 }
 
 void ts_data_device_on_keyboard_focus(ts_server *s, ts_surface_ctx *focused_sc) {
-    (void)s; (void)focused_sc;
+    if (!s || !focused_sc || !focused_sc->wl_res) return;
+    struct wl_client *fc = wl_resource_get_client(focused_sc->wl_res);
+    struct ts_device_entry *it;
+    wl_list_for_each(it, &s->data_devices, link) {
+        if (wl_resource_get_client(it->res) == fc) {
+            send_selection_to_device(it);
+        }
+    }
+    ts_server_flush_clients(s);
 }
 
 static struct ts_data_source *create_source(ts_server *s, struct wl_client *client, int is_primary, uint32_t id, uint32_t ver) {
