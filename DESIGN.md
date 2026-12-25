@@ -1,4 +1,4 @@
-# Waylandコンポジター 設計書（公開版 v0.6）
+# Waylandコンポジター 設計書（公開版 v0.7）
 
 > **進捗メモ（v0.6）**: M0（最小 global 公開）・M1（nested バックエンド＋GLES3 SHM 合成＋`xdg-shell`）・M2（コンテナツリー・モード状態機械・バネ物理・`xdg_popup`）に続き、**M3a（TOML 設定ファイルとライブリロード・`wlr-layer-shell` による背景／パネル配置・`wl_data_device` および `zwp_primary_selection` によるコピペ）**を完了した。M1 の記録は §9、M2 は §10、M3a の設計判断と検証結果は §11 に記載する。IME（text-input-v3 / input-method-v2）とサブサーフェス合成は M3b へ送る。
 
@@ -309,9 +309,10 @@ sudo pacman -S --needed foot weston swaybg fuzzel fcitx5 fcitx5-im waybar
 
 ### 8.2 次の一手
 
-1. リポジトリを初期化し、MIT `LICENSE` と `THIRD_PARTY_NOTICES` を置く。`DESIGN.md` を本書でコミットする。
-2. **M0 スパイク**: `wl_display_create`・`wl_display_add_socket_auto`・`wl_display_init_shm` を呼び、`wl_compositor` と `wl_output` の global だけ公開して `weston-info` が通ることを確認する。
-3. nested 用の最小 GL ウィンドウを開き、`xdg_wm_base` の ping と configure を通して `foot` 1枚（M1）を出す。
+M0〜M3b（IME・サブサーフェス合成）は完了した。次の一手は **M4（TTY 実機バックエンド）** のスパイクである。
+1. libseat + DRM atomic + GBM + libinput で最小のセッション取得と出力確保を行い、`--backend tty` で既存の SHM／EGL レンダラを載せる。
+2. VT 切替（pause/resume）・異常終了時の DRM master 返却・TTY 復帰の安全網を先に作る。
+3. `wl_shm` 経路を保ったまま `zwp_linux_dmabuf_v1` の EGLImage 取り込みを検証し、AMD/Intel Mesa での modifier 互換性を確認する。
 
 ### 8.3 正典・参考文献
 
@@ -468,3 +469,36 @@ M3 を一度に実装すると検証対象が大きくなりすぎるため、�
   - layer-shell のパネル（top・高さ 36px・exclusive_zone 40）と背景（4 辺アンカー・1280×720）がともにマップされ、タイル用 usable area が `(0, 40, 1280, 680)` に縮小されること、保存したフレーム（PPM）でパネルが上端に描かれタイル窓がその下に並ぶことを画像で確認。
   - クリップボードとプライマリセレクションの両方で、オーナープロセスからペースト側へ `TESSERA_CLIP_OK_42` がパイプ越しに届き EOF が閉じること（`CLIP_PASTE_OK`・`PRIMARY_PASTE_OK`・`EXIT:0`）。全体として `[self-test] PASS`（exit code 0）。
 - 回帰確認: 従来の M2 `--self-test --spawn-foot` も引き続き `[self-test] PASS` で通過する。
+
+
+---
+
+## 12. M3b 実装の設計記録（サブサーフェス合成・日本語 IME）
+
+### 12.1 サブサーフェス（`c_shim/subsurface_shim.c`・`src/wm/subsurface.odin`）
+
+- `wl_subcompositor` v1 を公開し、`wl_subsurface` の `set_position`・`place_above`・`place_below`・`set_sync`・`set_desync` を実装する。
+- 初期状態は **sync**。sync の子サーフェスが `wl_surface.commit` しても直ちには反映せず、`staged_buffer`・`staged_sub_x/y` に保留し、親サーフェスの commit 時（`ts_subsurface_on_parent_commit`）にまとめて昇格させる。入れ子の subsurface は親 subsurface の昇格に連動して再帰的に昇格する。`set_desync` すると保留分を即座に適用し、以後は子の commit を直ちに反映する。
+- subsurface はコンテナツリーに入れず、Odin 側では `.Subsurface` 状態の `Window_Item`（`is_subsurface = true`、`sub_parent_id`）として保持し、親の画面座標に `sub_x`/`sub_y` を加算して再帰的に描画する。ヒットテストは親より subsurface を優先し、フォーカスやタイル配置の対象からは除外する。
+
+### 12.2 バッファ寿命の修正（M3b 回帰で発見）
+
+- 既存のサーバー実装は `wl_buffer` の破棄リスナーを持たず、クライアントが `wl_buffer.destroy` を送ると解放後の `wl_resource*` が `sc->current_buffer` に残り、`ts_surface_copy_shm_pixels` が `wl_shm_buffer_get` でクラッシュする可能性があった。`foot` がサブサーフェスの小さなバッファを頻繁に作り直す状況で顕在化したため、サーフェスごとに `buf_trackers` リストを持たせて破棄時に参照をクリアするように修正した。
+- あわせて、`pending_buffer` や `staged_buffer` をリリースせずに `current_buffer` へ移動する処理を統一し、同一バッファの二重リリース（クライアントの再利用中破棄）と「バッファを添付しない `set_position` の commit でサイズ・座標が 0 に戻る」不具合を修正した。
+
+### 12.3 日本語 IME（`c_shim/ime_shim.c`）
+
+- **text-input-v3**: `zwp_text_input_manager_v3` → `zwp_text_input_v3`。クライアントの `enable`/`disable` と状態変更を二重バッファで管理し、`commit` のたびに `done(serial)` を返してクライアントの `commit_count` を進める。サーバーがアクティブなテキスト入力を選び、`activate`・`text_input_enter`・`text_input_leave`・`deactivate` を送る。キーボードフォーカス変更・surface 破棄時にも `leave`／IM への `deactivate` を確実に届ける。
+- **input-method-v2**: fcitx5 は `done` イベントを受けてから `grab_keyboard` を呼ぶため、`activate`／状態送信とあわせて `done(serial)` を送る。`grab_keyboard` の `keymap` にはサーバーの xkb キーマップを渡し、`key` リクエストは evdev キーコードとして扱う。
+- **virtual-keyboard-v1**: fcitx5 が未処理キーを `virtual_keyboard.key` で返すため、この経路は IM グラブを通さず `ts_keyboard_send_key_direct` でクライアントへ直接配送する（経由させると IM → virtual_keyboard → IM の無限ループになる）。
+- **commit の serial 検証**: `zwp_input_method_v2.commit(serial)` は「その `input_method` オブジェクトから送った `done` イベントの累計数」と一致する場合のみ適用する（仕様の MUST に相当）。不一致の commit は状態を変更せず破棄する。
+- **input-popup-surface-v2**: `zwp_input_popup_surface_v2` でラップされた `wl_surface` は role 5（`.Input_Popup`）として通常のタイル対象にせず、IME が報告するテキスト入力カーソル矩形（`cursor_rectangle`）の下端を基準に画面内へクランプして合成する。
+
+### 12.4 M3b の検証結果
+
+- **サブサーフェス**: `tests/m3b_client.c subsurface` が親ウィンドウ上に子サーフェスを `(50,40)`・`120x80` で配置し、タイルツリー外（`in_tree=false`）かつ正しい位置・サイズ・テクスチャで合成されることを自動検証で確認した。
+- **擬似 IM テスト**: `--m3b-test` で擬似 IM（`fake-im`）がキー grab・`set_preedit_string`・`commit_string`（`NIHONGO`）・IME ポップアップ表示を行い、クライアント側で `TI_ENTER`・`TI_PREEDIT`・`TI_COMMIT_STRING`・`TI_DONE` が観測されて `[self-test] PASS`（exit 0）。
+- **実 fcitx5＋mozc テスト**: `--m3b-test --fcitx` で実際の fcitx5（5.1.x）と mozc を起動し、mozc へ切り替えて `konnichiha` を1キーずつ送ったところ、`こ` → `こん` → … → `こんにちは` と preedit が進み、`Space` で変換候補窓（input popup surface）がカーソル下に描画（`popup_drawn=true`）され、`Return` で `こんにちは` の `TI_COMMIT_STRING` が届いて `[self-test] PASS`（exit 0）となった。
+  - 環境メモ: WSLg 上では fcitx5-mozc が `getsockopt(SO_PEERCRED)` でサーバーの `/proc/<pid>/exe` 実パスが `mozc_server` 自身であることを検証する。テスト用ディレクトリへのシンボリックリンク経由で起動すると実パスが `$FR/usr/lib/mozc/mozc_server` になり mozc クライアントが無通信で切断されるため、検証時は `/usr/lib/mozc/mozc_server` に実ファイルとして配置して確認した。
+  - `dbus-run-session` は `XDG_RUNTIME_DIR` のパーミッションが `0700` 以外だと起動に失敗するため、テスト用の 0700 ディレクトリを専用に作成している。また初期 IM が `keyboard-us` から `Trigger Key` だけでは切り替わらない環境があるため、同じ D-Bus セッション内から `fcitx5-remote -s mozc` を実行して確実に切り替えている。
+- **回帰確認**: `--self-test --spawn-foot`（M2 相当）と `--m3-test --config <path>`（M3a 相当）はともに `[self-test] PASS`（exit 0）。`src/wm`・`src/config`・`src/anim` の `odin test` も全て成功している。

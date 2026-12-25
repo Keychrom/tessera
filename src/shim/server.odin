@@ -69,6 +69,22 @@ Layer_Hooks :: struct {
     on_layer_need_configure:  Layer_Need_Configure_Proc,
 }
 
+Sub_Created_Proc :: #type proc "c" (user: rawptr, surface_id: u64, parent_id: u64, x: i32, y: i32)
+Sub_Position_Proc :: #type proc "c" (user: rawptr, surface_id: u64, x: i32, y: i32)
+Sub_Destroyed_Proc :: #type proc "c" (user: rawptr, surface_id: u64)
+Sub_Hooks :: struct {
+    on_subsurface_created:  Sub_Created_Proc,
+    on_subsurface_position: Sub_Position_Proc,
+    on_subsurface_destroyed: Sub_Destroyed_Proc,
+}
+
+Ime_Popup_Created_Proc :: #type proc "c" (user: rawptr, surface_id: u64)
+Ime_Cursor_Rect_Proc :: #type proc "c" (user: rawptr, surface_id: u64, x: i32, y: i32, w: i32, h: i32)
+Ime_Hooks :: struct {
+    on_ime_popup_created: Ime_Popup_Created_Proc,
+    on_ime_cursor_rect:   Ime_Cursor_Rect_Proc,
+}
+
 WL_EVENT_READABLE :: 0x01
 WL_EVENT_WRITABLE :: 0x02
 
@@ -109,6 +125,15 @@ foreign shim_lib {
     ts_layer_send_configure :: proc(s: rawptr, surface_id: u64, w: u32, h: u32) -> c.int ---
     ts_layer_set_layer :: proc(s: rawptr, surface_id: u64, layer: u32) ---
     ts_server_set_sighup_callback :: proc(s: rawptr, cb: proc "c" (data: rawptr), data: rawptr) ---
+
+    ts_server_set_sub_hooks :: proc(s: rawptr, hooks: ^Sub_Hooks, user: rawptr) ---
+    ts_subsurface_collect_order :: proc(s: rawptr, out_ids: [^]u64, max_count: c.int) -> c.int ---
+    ts_server_set_ime_hooks :: proc(s: rawptr, hooks: ^Ime_Hooks, user: rawptr) ---
+    ts_ime_is_active :: proc(s: rawptr) -> c.int ---
+    ts_ime_is_popup_visible :: proc(s: rawptr) -> c.int ---
+    ts_ime_surface_is_popup :: proc(s: rawptr, surface_id: u64) -> c.int ---
+    ts_ime_visible_popup_surface :: proc(s: rawptr) -> u64 ---
+    ts_ime_has_keyboard_grab :: proc(s: rawptr) -> c.int ---
 
     ts_nested_create :: proc(w: c.int, h: c.int, title: cstring) -> rawptr ---
     ts_nested_init_egl :: proc(n: rawptr) -> c.int ---

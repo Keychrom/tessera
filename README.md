@@ -7,8 +7,8 @@
 - 言語・描画: **Odin** ＋ **OpenGL ES 3（GLSL ES 3.00）**（C シム最小限併用）
 - 設計の正本: [`DESIGN.md`](./DESIGN.md)
 
-> **Status: M2 完了・M3a（TOML 設定・layer-shell・コピペ）完了 — まだ開発初期**
-> 既存の Wayland セッション内に `tessera` の窓を開き、その中で複数の `foot` がマスター／スタック・BSP・モノクルのツリー配置で並び、スプリングによる位置・サイズ補間・モード操作・ポップアップ表示に加えて、TOML 設定ファイルのライブリロード、layer-shell（外部パネル・壁紙）、クリップボードとプライマリセレクションによるコピペが動く段階です。**日常の実用環境で使える状態ではありません**（TTY/DRM 実機バックエンド、dmabuf、IME・サブサーフェス合成は未実装）。
+> **Status: M3b（IME・サブサーフェス合成）完了 — まだ開発初期**
+> 既存の Wayland セッション内に `tessera` の窓を開き、その中で複数の `foot` がマスター／スタック・BSP・モノクルのツリー配置で並び、スプリングによる位置・サイズ補間・モード操作・ポップアップ表示に加えて、TOML 設定ファイルのライブリロード、layer-shell（外部パネル・壁紙）、クリップボードとプライマリセレクションによるコピペ、サブサーフェス合成、`text-input-v3` ＋ `input-method-v2` による fcitx5 日本語入力が動く段階です。**日常の実用環境で使える状態ではありません**（TTY/DRM 実機バックエンド、dmabuf、XWayland は未実装）。
 
 ---
 
@@ -20,7 +20,7 @@ It does **not** use `wlroots` or `Smithay`: protocol semantics, SHM surface mana
 ### Milestone M2 (Tiling & Springs, on top of M1)
 
 - Runs inside an existing Wayland session (`XDG_RUNTIME_DIR` / `WAYLAND_DISPLAY`) as a regular `xdg_toplevel` window backed by `wl_egl_window` + EGL/GLES3.
-- Exposes its own Wayland socket with `wl_compositor` (v4), `wl_output` (v3), `wl_seat` (v7, keyboard + pointer), `wl_shm` (internal `libwayland-server`), `xdg_wm_base` (v5, with ping/pong liveness check), `zxdg_decoration_manager_v1` (client-side decoration), `wl_subcompositor` (minimal), `zwlr_layer_shell_v1` (v5), `wl_data_device_manager` (v3), and `zwp_primary_selection_device_manager_v1` (v1).
+- Exposes its own Wayland socket with `wl_compositor` (v4), `wl_output` (v3), `wl_seat` (v7, keyboard + pointer), `wl_shm` (internal `libwayland-server`), `xdg_wm_base` (v5, with ping/pong liveness check), `zxdg_decoration_manager_v1` (client-side decoration), `wl_subcompositor` (v1, sync/desync subsurfaces), `zwlr_layer_shell_v1` (v5), `wl_data_device_manager` (v3), and `zwp_primary_selection_device_manager_v1` (v1).
 - **Container tree (`src/wm/tree.odin`)**: pure Odin binary tree with `Split_Dir` (`Horizontal` / `Vertical`) and `ratio` per branch, removal collapsing, directional focus (`focus_in_direction`), tree move/swap (`tree_move_focused` / `tree_swap_leaves`) and subtree ratio resizing (`tree_resize_focused`).
 - **Layouts**: `Master_Stack` (default, `master_ratio` adjustable), `Monocle` (`Alt+M`), and pure-tree **BSP** (`Alt+B` inserts tree splits along horizontal/vertical branches).
 - **Modal operation**: `Normal` mode (cyan focus border) and `Move_Resize` mode (amber border, 3px) managed by a pure state machine (`resolve_mode_binding`). Plain `hjkl`/arrows swap/move the focused window; `Shift+hjkl` resizes splits.
@@ -174,6 +174,25 @@ odin test src/config -out:build/test-config
 
 `--m3-test` はライブリロード（正常値の反映と不正値の拒否）・layer-shell パネルと背景のマッピングと排他ゾーン適用・クリップボードおよびプライマリセレクションの送受信（`tests/m3_client.c` を使用）を自動検証し、全て成功すると `[self-test] PASS` を出して終了します（`--config` のパスは既存ファイルでなくても構いません）。
 
+### M3b の自動セルフテスト（サブサーフェス・IME）
+
+```bash
+# 擬似 IME（fake-im）を使った自己完結テスト
+./build/tessera --socket tessera-m3btest --m3b-test
+
+# 実際の fcitx5 + mozc を使うテスト（別途 fcitx5・mozc のインストールと mozc プロファイル設定が必要）
+./build/tessera --socket tessera-m3bfc --m3b-test --fcitx --dump-frame /tmp/m3b-frame.ppm
+```
+
+`--m3b-test` は、子サーフェスの位置・サイズ・バッファが親の `foot`／タイルツリーとは別に合成されること（subsurface）、`text_input_v3` クライアントが `enter` → `preedit_string` → `commit_string` を正しく受け取ること、そして `zwp_input_popup_surface_v2` で表示される IME 候補窓がカーソル位置の下に描画されることを検証します。
+
+`--fcitx` を付けた場合は `TESSERA_FCITX5_ROOT`（未指定時は `$HOME/.tessera-dev/fcitx5-root`）に展開された fcitx5 を起動し、mozc へ切り替えたうえで `konnichiha` をキー入力します。変換候補窓を表示した後に `Space` → `Return` で確定し、`TI_PREEDIT` と `TI_COMMIT_STRING` が記録されれば `[self-test] PASS` で終了します（fcitx5-mozc は `/proc/<pid>/exe` で `mozc_server` のパスを検証するため、実環境で `fcitx5` をパッケージから直接実行している場合は `TESSERA_FCITX5_ROOT=/usr` 等が利用できます）。
+
+M3b の対応内容：
+- **サブサーフェス（`c_shim/subsurface_shim.c`・`src/wm/subsurface.odin`）**: `wl_subcompositor` v1、既定の sync モードと `set_desync`・`set_sync`、`set_position`（sync 時は親 commit に反映を保留）、`place_above`／`place_below` による兄弟順序、親 commit に伴う入れ子 subsurface の昇格。タイルツリーには挿入せず、親サーフェスの座標に追従して重ね描きします。
+- **日本語 IME（`c_shim/ime_shim.c`）**: `zwp_text_input_manager_v3`／`zwp_text_input_v3`（`enable`・`disable`・周辺テキスト・カーソル矩形・`commit`／`done`）、`zwp_input_method_v2`（`activate`／`deactivate`／`done`、`grab_keyboard` によるキー委譲、サーバーが送った `done` 数と一致する serial の `commit` のみ適用）、`zwp_virtual_keyboard_v1`（IM 側で処理しないキーを仮想キーボード経由でアプリへ返す経路。サーバーのキーマップを共有）、`zwp_input_popup_surface_v2`（IME ポップアップサーフェスをカーソル矩形の下に配置して描画）。
+- `wl_buffer` の破棄リスナーを追加し、クライアントが破棄済みのバッファを `current_buffer` が指し続けてクラッシュしないように修正しています。
+
 ## ロードマップの要約
 
 | 段階 | 目標 |
@@ -181,8 +200,8 @@ odin test src/config -out:build/test-config
 | M0 | `libwayland-server` で global を公開し、`wayland-info` が通る（完了） |
 | M1 | nested バックエンド＋ GLES3 レンダラ＋ `xdg-shell` で `foot` が開いてタイル・入力・終了ができる（完了） |
 | M2 | コンテナツリー・モード操作・バネ物理の統合・ポップアップ表示（現在ここ・完了） |
-| M3a | TOML 設定とライブリロード・layer-shell・コピペ（data-device / primary-selection）（現在ここ・完了） |
-| M3b | 日本語 IME（text-input-v3 / input-method-v2、fcitx5）・サブサーフェス合成 |
+| M3a | TOML 設定とライブリロード・layer-shell・コピペ（data-device / primary-selection）（完了） |
+| M3b | 日本語 IME（text-input-v3 / input-method-v2 / virtual-keyboard-v1、fcitx5＋mozc 検証済み）・サブサーフェス合成（現在ここ・完了） |
 | M4 | TTY 実機バックエンド（libseat + DRM + GBM）・dmabuf・公開用整備 |
 | M5 | 2パスシェーダー・空間カメラ・複数タイルルールの本実装 |
 

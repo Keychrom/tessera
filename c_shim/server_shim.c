@@ -60,6 +60,66 @@ ts_surface_ctx *ts_server_find_surface_by_wl(ts_server *s, struct wl_resource *w
     return NULL;
 }
 
+struct ts_buf_tracker {
+    ts_surface_ctx *sc;
+    struct wl_resource *res;
+    struct wl_listener destroy_listener;
+    struct wl_list link;
+};
+
+static void clear_buf_refs(ts_surface_ctx *sc, struct wl_resource *buf) {
+    if (sc->pending_buffer == buf) {
+        sc->pending_buffer = NULL;
+        if (!sc->staged_buffer) sc->has_buffer = 0;
+    }
+    if (sc->staged_buffer == buf) {
+        sc->staged_buffer = NULL;
+        sc->sub_staged = 0;
+    }
+    if (sc->current_buffer == buf) {
+        sc->current_buffer = NULL;
+        sc->current_w = 0;
+        sc->current_h = 0;
+    }
+}
+
+static void tracked_buffer_destroy(struct wl_listener *l, void *data) {
+    (void)data;
+    struct ts_buf_tracker *t = wl_container_of(l, t, destroy_listener);
+    if (t->sc) clear_buf_refs(t->sc, t->res);
+    wl_list_remove(&t->link);
+    free(t);
+}
+
+static void track_buffer(ts_surface_ctx *sc, struct wl_resource *buf) {
+    if (!sc || !buf) return;
+    struct ts_buf_tracker *it;
+    wl_list_for_each(it, &sc->buf_trackers, link) {
+        if (it->res == buf) return;
+    }
+    struct ts_buf_tracker *t = calloc(1, sizeof(*t));
+    if (!t) return;
+    t->sc = sc;
+    t->res = buf;
+    t->destroy_listener.notify = tracked_buffer_destroy;
+    wl_resource_add_destroy_listener(buf, &t->destroy_listener);
+    wl_list_insert(&sc->buf_trackers, &t->link);
+}
+
+static void release_buffer_ref(struct wl_resource **slot, struct wl_resource *other) {
+    if (*slot && *slot != other) wl_buffer_send_release(*slot);
+    *slot = NULL;
+}
+
+static void release_all_trackers(ts_surface_ctx *sc) {
+    while (!wl_list_empty(&sc->buf_trackers)) {
+        struct ts_buf_tracker *t = wl_container_of(sc->buf_trackers.next, t, link);
+        wl_list_remove(&t->destroy_listener.link);
+        wl_list_remove(&t->link);
+        free(t);
+    }
+}
+
 static void remove_frame_cb(ts_surface_ctx *sc, struct wl_resource *cb) {
     for (size_t i = 0; i < sc->frame_len; i++) {
         if (sc->frame_cbs[i] == cb) {
@@ -130,6 +190,7 @@ static void surface_handle_attach(struct wl_client *client, struct wl_resource *
     if (!sc) return;
     surface_release_pending(sc);
     sc->pending_buffer = buffer;
+    if (buffer) track_buffer(sc, buffer);
     sc->has_buffer = buffer != NULL;
     if (buffer) {
         struct wl_shm_buffer *shmb = wl_shm_buffer_get(buffer);
@@ -200,10 +261,23 @@ static void surface_handle_commit(struct wl_client *client, struct wl_resource *
     if (!sc) return;
 
     if (sc->role == 3) {
-        /* M1: subsurfaces are not composited; release buffers immediately. */
-        if (sc->pending_buffer) wl_buffer_send_release(sc->pending_buffer);
-        surface_release_pending(sc);
+        ts_subsurface_on_surface_commit(sc);
+        return;
+    }
+
+    /* IME input popup surface (role 5): plain wl_surface buffer, compositor-positioned. */
+    if (sc->role == 5) {
+        surface_release_current(sc);
+        sc->current_buffer = sc->pending_buffer;
+        sc->pending_buffer = NULL;
+        sc->current_w = sc->has_buffer ? sc->pending_w : 0;
+        sc->current_h = sc->has_buffer ? sc->pending_h : 0;
+        sc->current_scale = sc->pending_scale;
+        int has_buf5 = sc->has_buffer;
         sc->has_buffer = 0;
+        if (sc->server->hooks.on_surface_committed) {
+            sc->server->hooks.on_surface_committed(sc->server->user, sc->id, sc->current_w, sc->current_h, has_buf5);
+        }
         ts_flush_frame_callbacks(sc);
         return;
     }
@@ -233,6 +307,7 @@ static void surface_handle_commit(struct wl_client *client, struct wl_resource *
     int has_buf = sc->has_buffer;
     sc->has_buffer = 0;
 
+    ts_subsurface_on_parent_commit(sc);
     if (sc->server->hooks.on_surface_committed) {
         sc->server->hooks.on_surface_committed(sc->server->user, sc->id, sc->current_w, sc->current_h, has_buf);
     }
@@ -279,10 +354,19 @@ static void surface_on_destroy(struct wl_listener *l, void *data) {
 
     ts_xdg_on_surface_destroyed(sc);
     ts_layer_shell_on_surface_destroyed(sc);
+    ts_ime_on_surface_destroyed(sc);
+    ts_subsurface_on_surface_destroyed(sc);
+    if (srv->sub_hooks.on_subsurface_destroyed) {
+        /* Safe cleanup for any Odin-side subsurface table entry */
+        srv->sub_hooks.on_subsurface_destroyed(srv->sub_user, sid);
+    }
 
     if (srv->kb_focus_id == sid) {
-        srv->kb_focus_id = 0;
+        /* Route through ts_keyboard_set_focus so IME gets deactivate + text_input leave */
+        srv->kb_focus_id = 0; /* prevent re-entry from ts_keyboard_set_focus guard */
         ts_data_device_on_keyboard_focus(srv, NULL);
+        ts_ime_on_keyboard_focus(srv, sid, 0);
+        ts_server_flush_clients(srv);
     }
     if (srv->ptr_focus_id == sid) {
         srv->ptr_focus_id = 0;
@@ -295,6 +379,7 @@ static void surface_on_destroy(struct wl_listener *l, void *data) {
     surface_release_current(sc);
     ts_flush_frame_callbacks(sc);
     free(sc->frame_cbs);
+    release_all_trackers(sc);
     wl_list_remove(&sc->link);
     wl_list_remove(&sc->destroy_listener.link);
     free(sc);
@@ -322,6 +407,7 @@ static void compositor_create_surface(struct wl_client *client, struct wl_resour
     sc->pending_scale = 1;
     sc->current_scale = 1;
     wl_list_init(&sc->link);
+    wl_list_init(&sc->buf_trackers);
     wl_list_insert(&srv->surfaces, &sc->link);
 
     wl_resource_set_implementation(sr, &surface_impl, sc, NULL);
@@ -332,81 +418,7 @@ static void compositor_create_surface(struct wl_client *client, struct wl_resour
        or first mapped commit. Keep on_surface_created for compatibility only on xdg_toplevel role creation. */
 }
 
-/* ---------------- wl_subcompositor (minimal stub for clients requiring global) ---------------- */
-
-static void subsurface_destroy_cb(struct wl_client *client, struct wl_resource *r) {
-    (void)client;
-    ts_surface_ctx *sc = (ts_surface_ctx *)wl_resource_get_user_data(r);
-    if (sc && sc->sub_res == r) {
-        sc->sub_res = NULL;
-        sc->sub_parent = NULL;
-        sc->role = 0;
-    }
-    wl_resource_destroy(r);
-}
-static void subsurface_set_position(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) {
-    (void)c; (void)x; (void)y;
-    ts_surface_ctx *sc = wl_resource_get_user_data(r);
-    (void)sc;
-}
-static void subsurface_place_above(struct wl_client *c, struct wl_resource *r, struct wl_resource *sib) {
-    (void)c; (void)r; (void)sib;
-}
-static void subsurface_place_below(struct wl_client *c, struct wl_resource *r, struct wl_resource *sib) {
-    (void)c; (void)r; (void)sib;
-}
-static void subsurface_set_sync(struct wl_client *c, struct wl_resource *r) { (void)c; (void)r; }
-static void subsurface_set_desync(struct wl_client *c, struct wl_resource *r) { (void)c; (void)r; }
-
-static const struct wl_subsurface_interface subsurface_impl = {
-    .destroy = subsurface_destroy_cb,
-    .set_position = subsurface_set_position,
-    .place_above = subsurface_place_above,
-    .place_below = subsurface_place_below,
-    .set_sync = subsurface_set_sync,
-    .set_desync = subsurface_set_desync,
-};
-
-static void subsurface_on_destroy_resource(struct wl_listener *l, void *data) {
-    (void)data;
-    ts_surface_ctx *sc = wl_container_of(l, sc, sub_destroy_listener);
-    sc->sub_res = NULL;
-    sc->sub_parent = NULL;
-    if (sc->role == 3) sc->role = 0;
-}
-
-static void subcomp_destroy(struct wl_client *c, struct wl_resource *r) { (void)c; wl_resource_destroy(r); }
-static void subcomp_get_subsurface(struct wl_client *client, struct wl_resource *scr, uint32_t id,
-                                   struct wl_resource *surf, struct wl_resource *parent) {
-    ts_surface_ctx *sc = wl_resource_get_user_data(surf);
-    ts_surface_ctx *psc = wl_resource_get_user_data(parent);
-    if (!sc || !psc || sc == psc || sc->role != 0 || sc->xds || sc->sub_res) {
-        wl_resource_post_error(scr, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "invalid subsurface");
-        return;
-    }
-    struct wl_resource *r = wl_resource_create(client, &wl_subsurface_interface, 1, id);
-    if (!r) return;
-    sc->role = 3;
-    sc->sub_parent = psc;
-    sc->sub_res = r;
-    sc->sub_destroy_listener.notify = subsurface_on_destroy_resource;
-    wl_resource_set_implementation(r, &subsurface_impl, sc, NULL);
-    wl_resource_add_destroy_listener(r, &sc->sub_destroy_listener);
-}
-
-static const struct wl_subcompositor_interface subcomp_impl = {
-    .destroy = subcomp_destroy,
-    .get_subsurface = subcomp_get_subsurface,
-};
-
-/* wl_data_device_manager and primary-selection globals are implemented in data_shim.c */
-
-static void subcomp_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
-    (void)data;
-    uint32_t v = version < 1 ? version : 1;
-    struct wl_resource *r = wl_resource_create(client, &wl_subcompositor_interface, v, id);
-    if (r) wl_resource_set_implementation(r, &subcomp_impl, data, NULL);
-}
+/* wl_subcompositor / wl_subsurface is implemented in subsurface_shim.c */
 
 static void region_handle_destroy(struct wl_client *client, struct wl_resource *r) {
     (void)client;
@@ -680,6 +692,7 @@ void ts_keyboard_set_focus(ts_server *s, uint64_t surface_id) {
         }
     }
     ts_data_device_on_keyboard_focus(s, ts_server_find_surface(s, surface_id));
+    ts_ime_on_keyboard_focus(s, prev_id, surface_id);
     ts_server_flush_clients(s);
 }
 
@@ -688,6 +701,20 @@ void ts_keyboard_clear_focus(ts_server *s) {
 }
 
 void ts_keyboard_send_key(ts_server *s, uint32_t key, uint32_t state, uint32_t time_ms) {
+    if (!s || !s->kb_focus_id) return;
+    if (ts_ime_forward_key(s, key, state, time_ms)) return;
+    ts_surface_ctx *sc = ts_server_find_surface(s, s->kb_focus_id);
+    if (!sc || !sc->wl_res) return;
+    struct seat_client *ksc;
+    wl_list_for_each(ksc, &s->seat_clients, link) {
+        if (ksc->keyboard && wl_resource_get_client(ksc->keyboard) == wl_resource_get_client(sc->wl_res)) {
+            wl_keyboard_send_key(ksc->keyboard, wl_display_next_serial(s->display), time_ms, key, state);
+        }
+    }
+    ts_server_flush_clients(s);
+}
+
+void ts_keyboard_send_key_direct(ts_server *s, uint32_t key, uint32_t state, uint32_t time_ms) {
     if (!s || !s->kb_focus_id) return;
     ts_surface_ctx *sc = ts_server_find_surface(s, s->kb_focus_id);
     if (!sc || !sc->wl_res) return;
@@ -698,6 +725,11 @@ void ts_keyboard_send_key(ts_server *s, uint32_t key, uint32_t state, uint32_t t
         }
     }
     ts_server_flush_clients(s);
+}
+
+int ts_ime_forward_modifiers(ts_server *s, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
+    if (!s || !s->ime_state) return 0;
+    return ts_ime_is_active(s) ? 1 : 0;
 }
 
 void ts_keyboard_send_modifiers(ts_server *s, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
@@ -895,6 +927,7 @@ ts_server *ts_server_create(const char *socket_name, char *out_socket, size_t ou
     s->display = display;
     s->loop = wl_display_get_event_loop(display);
     wl_list_init(&s->surfaces);
+    ts_subsurface_init(s);
     wl_list_init(&s->seat_clients);
     wl_list_init(&s->data_devices);
     wl_list_init(&s->data_sources);
@@ -924,7 +957,7 @@ ts_server *ts_server_create(const char *socket_name, char *out_socket, size_t ou
     s->g_compositor = wl_global_create(display, &wl_compositor_interface, TESSERA_COMPOSITOR_VERSION, s, compositor_bind);
     s->g_output = wl_global_create(display, &wl_output_interface, TESSERA_OUTPUT_VERSION, s, output_bind);
     s->g_seat = wl_global_create(display, &wl_seat_interface, TESSERA_SEAT_VERSION, s, seat_bind);
-    s->g_subcompositor = wl_global_create(display, &wl_subcompositor_interface, 1, s, subcomp_bind);
+    s->g_subcompositor = wl_global_create(display, &wl_subcompositor_interface, 1, s, ts_subcomp_bind_public);
     /* wl_data_device_manager and layer-shell / primary-selection globals are created by their shims */
     if (!s->g_compositor || !s->g_output || !s->g_seat || !s->g_subcompositor) {
         wl_display_destroy(display);
@@ -933,7 +966,7 @@ ts_server *ts_server_create(const char *socket_name, char *out_socket, size_t ou
     }
     g_active_server = s;
 
-    if (ts_xdg_init(s) != 0 || ts_data_device_init(s) != 0 || ts_layer_shell_init(s) != 0) {
+    if (ts_xdg_init(s) != 0 || ts_data_device_init(s) != 0 || ts_layer_shell_init(s) != 0 || ts_ime_init(s) != 0) {
         wl_display_destroy(display);
         free(s);
         return NULL;
@@ -956,6 +989,12 @@ void ts_server_set_xdg_hooks(ts_server *s, const ts_xdg_hooks *hooks, void *user
     if (!s || !hooks) return;
     s->xdg_hooks = *hooks;
     s->xdg_user = user;
+}
+
+void ts_server_set_sub_hooks(ts_server *s, const ts_sub_hooks *hooks, void *user) {
+    if (!s || !hooks) return;
+    s->sub_hooks = *hooks;
+    s->sub_user = user;
 }
 
 static int stop_wakeup_timer_cb(void *data) {
@@ -996,6 +1035,7 @@ void ts_server_destroy(ts_server *s) {
     wl_display_destroy_clients(s->display);
     wl_display_destroy(s->display);
     if (s->keymap_fd >= 0) close(s->keymap_fd);
+    free(s->ime_state);
     if (s->xkb_keymap) xkb_keymap_unref(s->xkb_keymap);
     if (s->xkb_ctx) xkb_context_unref(s->xkb_ctx);
     free(s);

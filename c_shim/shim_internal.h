@@ -30,6 +30,9 @@ typedef struct ts_surface_ctx {
 
     struct wl_resource *pending_buffer;
     struct wl_resource *current_buffer;
+    struct wl_resource *staged_buffer; /* sync subsurface: committed but waiting for parent commit */
+    int32_t staged_w, staged_h, staged_scale, staged_has_buffer;
+    int32_t staged_sub_x, staged_sub_y;
     int32_t pending_w, pending_h;
     int32_t current_w, current_h;
     int32_t pending_scale, current_scale;
@@ -39,11 +42,19 @@ typedef struct ts_surface_ctx {
     size_t frame_len;
     size_t frame_cap;
 
-    int role; /* 0 = none, 1 = xdg_toplevel, 2 = xdg_popup, 3 = subsurface */
+    int role; /* 0 = none, 1 = xdg_toplevel, 2 = xdg_popup, 3 = subsurface, 4 = layer, 5 = input_popup */
     struct ts_surface_ctx *sub_parent;
     struct wl_resource *sub_res;
     struct wl_listener sub_destroy_listener;
-    int sub_x, sub_y;
+    struct wl_list buf_trackers; /* list of ts_buf_tracker */
+    struct wl_list sub_order_link;      /* in ts_server.sub_order (bottom -> top) */
+    int sub_in_order;
+    int sub_sync;                       /* 1 = sync with parent commit, 0 = desync */
+    int sub_staged;                     /* sync child committed new state waiting for parent */
+    struct wl_resource *ime_popup_res;   /* zwp_input_popup_surface_v2 (role == 5) */
+    int ime_popup_active;                /* input method currently activated */
+    int32_t sub_x, sub_y;
+    int32_t pending_sub_x, pending_sub_y;
     struct ts_surface_ctx *popup_parent;
     struct ts_xdg_surface *xds;
 
@@ -90,11 +101,17 @@ struct ts_server {
 
     struct wl_list seat_clients;
     struct wl_list surfaces;
+    struct wl_list sub_order; /* list of ts_surface_ctx.sub_order_link, bottom -> top */
 
     ts_surface_hooks hooks;
     ts_xdg_hooks xdg_hooks;
     ts_layer_hooks layer_hooks;
     ts_data_hooks data_hooks;
+    ts_sub_hooks sub_hooks;
+    void *sub_user;
+    ts_ime_hooks ime_hooks;
+    void *ime_user;
+    void *ime_state; /* internal ime_shim state */
     void *user;
     void *xdg_user;
     void *layer_user;
@@ -120,6 +137,26 @@ void ts_flush_frame_callbacks(ts_surface_ctx *sc);
 int ts_xdg_init(ts_server *s);
 int ts_xdg_on_surface_commit(ts_surface_ctx *sc);
 void ts_xdg_on_surface_destroyed(ts_surface_ctx *sc);
+
+/* Subsurface helpers (subsurface_shim.c) */
+int ts_subsurface_init(ts_server *s);
+void ts_subcomp_bind_public(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void ts_subsurface_remove_from_order(ts_surface_ctx *sc);
+/* Returns 1 if commit was handled (staged or promoted) and main loop should flush frame callbacks itself. */
+int ts_subsurface_on_surface_commit(ts_surface_ctx *sc);
+/* Promote staged state of sync children of psc after psc committed; returns non-zero if any promoted. */
+int ts_subsurface_on_parent_commit(ts_surface_ctx *psc);
+void ts_subsurface_on_surface_destroyed(ts_surface_ctx *sc);
+ts_surface_ctx *ts_subsurface_root_ancestor(ts_surface_ctx *sc);
+void ts_ime_on_keyboard_focus(ts_server *s, uint64_t prev_id, uint64_t new_id);
+void ts_ime_on_surface_destroyed(ts_surface_ctx *sc);
+void ts_ime_send_modifiers_if_grabbed(ts_server *s);
+void ts_keyboard_send_key_direct(ts_server *s, uint32_t key, uint32_t state, uint32_t time_ms);
+int ts_ime_forward_modifiers(ts_server *s, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group);
+int ts_subsurface_collect_order(ts_server *s, uint64_t *out_ids, int max_count);
+void ts_surface_promote_pending_public(ts_surface_ctx *sc);
+void ts_surface_promote_pending_for_sub(ts_surface_ctx *sc, int release_only);
+struct wl_list *ts_server_sub_order_list(ts_server *s);
 
 /* Ping/pong unresponsive client checks (5s timeout). */
 void ts_xdg_tick_pings(ts_server *s, uint64_t now_ms);

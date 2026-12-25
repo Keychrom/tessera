@@ -100,6 +100,16 @@ typedef struct ts_xdg_hooks {
 } ts_xdg_hooks;
 
 void ts_server_set_xdg_hooks(ts_server *s, const ts_xdg_hooks *hooks, void *user);
+
+/* Subsurface hooks: parent_id is immediate parent wl_surface's tessera id. */
+typedef struct ts_sub_hooks {
+    void (*on_subsurface_created)(void *user, uint64_t surface_id, uint64_t parent_id, int32_t x, int32_t y);
+    void (*on_subsurface_position)(void *user, uint64_t surface_id, int32_t x, int32_t y);
+    void (*on_subsurface_destroyed)(void *user, uint64_t surface_id);
+} ts_sub_hooks;
+void ts_server_set_sub_hooks(ts_server *s, const ts_sub_hooks *hooks, void *user);
+int ts_subsurface_collect_order(ts_server *s, uint64_t *out_ids, int max_count);
+int ts_surface_is_sync_subsurface(ts_server *s, uint64_t surface_id);
 int ts_xdg_send_toplevel_configure(ts_server *s, uint64_t surface_id, int32_t w, int32_t h, bool activated);
 void ts_xdg_dismiss_popups(ts_server *s);
 void ts_xdg_send_toplevel_close(ts_server *s, uint64_t surface_id);
@@ -127,6 +137,24 @@ typedef struct ts_data_hooks {
     void (*on_selection_changed)(void *user, int is_primary, int has_selection);
 } ts_data_hooks;
 void ts_server_set_data_hooks(ts_server *s, const ts_data_hooks *hooks, void *user);
+
+/* IME (text-input-v3 + input-method-v2 + virtual-keyboard-v1), M3b */
+typedef struct ts_ime_hooks {
+    /* Input popup (candidate window) surface created or position/visibility changed */
+    void (*on_ime_popup_created)(void *user, uint64_t surface_id);
+    void (*on_ime_cursor_rect)(void *user, uint64_t surface_id, int32_t x, int32_t y, int32_t w, int32_t h);
+} ts_ime_hooks;
+int ts_ime_init(ts_server *s);
+void ts_server_set_ime_hooks(ts_server *s, const ts_ime_hooks *hooks, void *user);
+/* Forward a key press/release from nested backend; returns 1 if consumed by input method grab. */
+int ts_ime_forward_key(ts_server *s, uint32_t key, uint32_t state, uint32_t time_ms);
+int ts_ime_is_popup_visible(ts_server *s);
+int ts_ime_is_active(ts_server *s);
+/* Returns 1 if surface_id is an input popup (role == 5) and IM is active. */
+int ts_ime_surface_is_popup(ts_server *s, uint64_t surface_id);
+/* Find first visible input-popup surface (0 if none). */
+uint64_t ts_ime_visible_popup_surface(ts_server *s);
+int ts_ime_has_keyboard_grab(ts_server *s);
 
 #ifdef __cplusplus
 }

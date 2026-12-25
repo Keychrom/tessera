@@ -7,6 +7,8 @@ Surface_Map_State :: enum {
     Mapped,         /* at least one acked buffer committed; visible */
     Popup,          /* popup surface (tracked separately from tiling order) */
     Layer,          /* layer-shell surface (outside tiling tree, mapped flag tracks visibility) */
+    Subsurface,     /* wl_subsurface child of another surface; outside tiling tree */
+    Input_Popup,    /* zwp_input_popup_surface_v2 (IME candidate window), outside tiling tree */
 }
 
 Window_Record :: struct {

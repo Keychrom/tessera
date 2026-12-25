@@ -29,6 +29,12 @@ Window_Item :: struct {
     layer_kbd:    u32,
     layer_x:      f32,
     layer_y:      f32,
+    is_subsurface: bool,
+    sub_parent_id: u64,
+    sub_x, sub_y: i32,
+    is_ime_popup: bool,
+    ime_cursor_id: u64,
+    ime_rx, ime_ry, ime_rw, ime_rh: i32,
     popup_parent: u64,
     pop_x, pop_y: i32,   // relative to parent window origin
     pop_w, pop_h: i32,
@@ -87,6 +93,12 @@ App :: struct {
     layer_cfg_n:    int,
     super_down:     bool,
     m3_test:        bool,
+    m3b_test:       bool,
+    m3b_use_fcitx:  bool,
+    m3b_popup_seen_log: int,
+    m3b_ime_popup_drawn: bool,
+    m3b_fcitx_pid:   c.int,
+    ctrl_down:      bool,
 }
 
 app: App
@@ -274,6 +286,26 @@ on_surface_committed :: proc "c" (user: rawptr, surface_id: u64, width: i32, hei
         w.record.width = width
         w.record.height = height
     }
+    if w.is_subsurface {
+        if has_buffer != 0 {
+            w.record.width = width
+            w.record.height = height
+            w.record.has_buffer = true
+            w.record.state = .Subsurface
+            w.needs_upload = true
+        } else {
+            w.record.has_buffer = false
+        }
+        shim.ts_nested_request_redraw(app.nested)
+        return
+    }
+    if w.is_ime_popup {
+        w.record.state = .Input_Popup
+        w.record.has_buffer = (has_buffer != 0)
+        w.needs_upload = true
+        shim.ts_nested_request_redraw(app.nested)
+        return
+    }
     if w.is_layer {
         if has_buffer != 0 {
             w.record.has_buffer = true
@@ -350,6 +382,81 @@ ensure_layer_item :: proc(id: u64) -> ^Window_Item {
         w = it
     }
     return w
+}
+
+ensure_non_toplevel_item :: proc(id: u64, state: wm.Surface_Map_State) -> ^Window_Item {
+    w := find_item(id)
+    if w == nil && app.win_count < len(app.windows) {
+        it := &app.windows[app.win_count]
+        app.win_count += 1
+        it^ = Window_Item{}
+        it.id = id
+        it.record = wm.Window_Record{surface_id = id, state = state}
+        w = it
+    }
+    return w
+}
+
+on_sub_created :: proc "c" (user: rawptr, surface_id: u64, parent_id: u64, x: i32, y: i32) {
+    context = runtime.default_context()
+    w := ensure_non_toplevel_item(surface_id, .Subsurface)
+    if w == nil do return
+    w.is_subsurface = true
+    w.is_toplevel = false
+    w.sub_parent_id = parent_id
+    w.sub_x = x
+    w.sub_y = y
+    fmt.printf("[tessera] subsurface created: id=%d parent=%d pos=(%d,%d)\n", surface_id, parent_id, x, y)
+    shim.ts_nested_request_redraw(app.nested)
+}
+
+on_sub_position :: proc "c" (user: rawptr, surface_id: u64, x: i32, y: i32) {
+    context = runtime.default_context()
+    w := find_item(surface_id)
+    if w == nil do return
+    w.sub_x = x
+    w.sub_y = y
+    shim.ts_nested_request_redraw(app.nested)
+}
+
+on_sub_destroyed :: proc "c" (user: rawptr, surface_id: u64) {
+    context = runtime.default_context()
+    w := find_item(surface_id)
+    if w == nil || !w.is_subsurface do return
+    render.remove_surface_texture(app.renderer, surface_id)
+    for i in 0..<app.win_count {
+        if app.windows[i].id == surface_id {
+            for j in i..<app.win_count-1 do app.windows[j] = app.windows[j+1]
+            app.win_count -= 1
+            app.windows[app.win_count] = Window_Item{}
+            break
+        }
+    }
+    shim.ts_nested_request_redraw(app.nested)
+}
+
+on_ime_popup_created :: proc "c" (user: rawptr, surface_id: u64) {
+    context = runtime.default_context()
+    if surface_id != 0 {
+        w := ensure_non_toplevel_item(surface_id, .Input_Popup)
+        if w != nil {
+            w.is_ime_popup = true
+            w.is_toplevel = false
+        }
+    }
+    shim.ts_nested_request_redraw(app.nested)
+}
+
+on_ime_cursor_rect :: proc "c" (user: rawptr, surface_id: u64, x: i32, y: i32, w: i32, h: i32) {
+    context = runtime.default_context()
+    for i in 0..<app.win_count {
+        it := &app.windows[i]
+        if it.is_ime_popup {
+            it.ime_cursor_id = surface_id
+            it.ime_rx, it.ime_ry, it.ime_rw, it.ime_rh = x, y, w, h
+        }
+    }
+    shim.ts_nested_request_redraw(app.nested)
 }
 
 on_layer_created :: proc "c" (user: rawptr, surface_id: u64, layer: u32, ns: cstring) {
@@ -796,6 +903,7 @@ focus_step :: proc(dir: wm.Focus_Move) {
 nested_on_mods :: proc "c" (user: rawptr, depressed: u32, latched: u32, locked: u32, group: u32, alt_down: u32, ctrl_down: u32, shift_down: u32) {
     context = runtime.default_context()
     app.alt_down = alt_down != 0
+    app.ctrl_down = ctrl_down != 0
     app.shift_down = shift_down != 0
     app.super_down = shim.ts_nested_mod_active(app.nested, 1) != 0
     // Do not pass Mod to clients when a compositor binding consumes it
@@ -825,13 +933,97 @@ window_screen_rect :: proc(w: ^Window_Item) -> wm.Rect {
         if rh <= 0 do rh = w.pop_h
         return wm.Rect{px + f32(w.pop_x), py + f32(w.pop_y), f32(rw), f32(rh)}
     }
+    if w.is_subsurface {
+        parent := find_item(w.sub_parent_id)
+        px, py: f32 = 0, 0
+        if parent != nil {
+            pr := window_screen_rect(parent)
+            px, py = pr.x, pr.y
+        }
+        return wm.Rect{px + f32(w.sub_x), py + f32(w.sub_y), f32(w.record.width), f32(w.record.height)}
+    }
     if w.spring_init {
         return wm.Rect{w.spring_x.x, w.spring_y.x, w.spring_w.x, w.spring_h.x}
     }
     return wm.Rect{0, 0, f32(w.record.width), f32(w.record.height)}
 }
 
+root_surface_id :: proc(id: u64) -> u64 {
+    cur := id
+    for _ in 0..<32 {
+        w := find_item(cur)
+        if w == nil || !w.is_subsurface do return cur
+        cur = w.sub_parent_id
+        if cur == 0 do return id
+    }
+    return id
+}
+
+surface_visible_on_screen :: proc(w: ^Window_Item) -> bool {
+    if w == nil || !w.record.has_buffer do return false
+    if w.is_subsurface {
+        p := find_item(w.sub_parent_id)
+        if p == nil do return false
+        return surface_visible_on_screen(p)
+    }
+    if w.is_layer {
+        return w.record.state == .Layer && w.record.mapped
+    }
+    if w.is_popup {
+        p := find_item(w.popup_parent)
+        return p != nil && wm.window_mapped(p.record)
+    }
+    if w.is_ime_popup do return false
+    return wm.window_mapped(w.record)
+}
+
+draw_surface_texture :: proc(w: ^Window_Item) {
+    if w == nil || !w.tex_uploaded || w.tex_id == 0 do return
+    rc := window_screen_rect(w)
+    if rc.w < 1 || rc.h < 1 do return
+    render.draw_rect_tex(app.renderer, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, 0.0, 1.0, 1.0, w.tex_id)
+}
+
+// Draw subsurface descendants of a root surface in bottom-to-top z-order.
+draw_subsurfaces_for :: proc(root_id: u64) {
+    ids: [256]u64
+    n := int(shim.ts_subsurface_collect_order(app.server, &ids[0], c.int(len(ids))))
+    // Draw in passes (root_id direct children first, then their children) to respect hierarchy
+    for pass in 0..<8 {
+        depth_target := pass
+        for i in 0..<n {
+            id := ids[i]
+            w := find_item(id)
+            if w == nil || !w.is_subsurface || !w.record.has_buffer do continue
+            // compute depth from root_id
+            depth := 0
+            cur := w.sub_parent_id
+            ok_root := false
+            for _ in 0..<32 {
+                if cur == root_id { ok_root = true; break }
+                if cur == 0 do break
+                pw := find_item(cur)
+                if pw == nil || !pw.is_subsurface do break
+                cur = pw.sub_parent_id
+                depth += 1
+            }
+            if !ok_root || depth != depth_target do continue
+            if !surface_visible_on_screen(w) do continue
+            draw_surface_texture(w)
+        }
+    }
+}
+
 ptr_hit_test :: proc(x, y: i32) -> u64 {
+    // 0) Subsurfaces above their parent (top-most in list order)
+    for i := app.win_count - 1; i >= 0; i -= 1 {
+        w := &app.windows[i]
+        if !w.is_subsurface || !surface_visible_on_screen(w) do continue
+        r := window_screen_rect(w)
+        if f32(x) >= r.x && f32(x) <= r.x + r.w && f32(y) >= r.y && f32(y) <= r.y + r.h {
+            return w.id
+        }
+    }
     // 1) Popups on top (last matching wins)
     for i := app.win_count - 1; i >= 0; i -= 1 {
         w := &app.windows[i]
@@ -907,8 +1099,8 @@ nested_on_ptr_button :: proc "c" (user: rawptr, button: u32, state: u32, time_ms
             if !on_popup_layer do shim.ts_xdg_dismiss_popups(app.server)
         }
         if hit != 0 {
-            if hw := find_item(hit); hw != nil && !hw.is_popup {
-                focus_window(hit)
+            if hw := find_item(hit); hw != nil && !hw.is_popup && !hw.is_ime_popup {
+                focus_window(root_surface_id(hit))
                 shim.ts_nested_request_redraw(app.nested)
             }
         }
@@ -993,6 +1185,7 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
                 render.draw_rect(r, app.out_w, app.out_h, rc.x - 1, rc.y - 1, rc.w + 2, rc.h + 2, 1.0, true, 0.20, 0.22, 0.28, 1.0, false, 0, 0, 1, 1)
             }
             render.draw_rect_tex(r, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, 0.0, 1.0, 1.0, w.tex_id)
+            draw_subsurfaces_for(w.id)
         }
     }
 
@@ -1013,7 +1206,48 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
         if rc.w < 2 || rc.h < 2 do continue
         render.draw_rect(r, app.out_w, app.out_h, rc.x - 1, rc.y - 1, rc.w + 2, rc.h + 2, 1.0, true, 0.12, 0.12, 0.14, 1.0, false, 0, 0, 1, 1)
         render.draw_rect_tex(r, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, 0.0, 1.0, 1.0, w.tex_id)
+        draw_subsurfaces_for(w.id)
     }
+
+    // 3) IME candidate popup (zwp_input_popup_surface_v2) near the active cursor rectangle
+    ime_pid := shim.ts_ime_visible_popup_surface(app.server)
+    if ime_pid != 0 {
+        if pw := find_item(ime_pid); pw != nil && pw.tex_uploaded && pw.tex_id != 0 {
+            anchor := find_item(app.focused_id)
+            ax, ay: f32 = 0, 0
+            if anchor != nil {
+                ar := window_screen_rect(anchor)
+                ax, ay = ar.x, ar.y
+            }
+            cx, cy, ch: f32 = 10, 10, 20
+            for i in 0..<app.win_count {
+                it := &app.windows[i]
+                if it.is_ime_popup {
+                    cx, cy, ch = f32(it.ime_rx), f32(it.ime_ry), f32(it.ime_rh)
+                    break
+                }
+            }
+            px := ax + cx
+            py := ay + cy + ch + 2
+            rcw := pw.record.width
+            rch := pw.record.height
+            if rcw <= 0 do rcw = 200
+            if rch <= 0 do rch = 40
+            fw, fh := f32(app.out_w), f32(app.out_h)
+            if px + f32(rcw) > fw do px = fw - f32(rcw) - 4
+            if py + f32(rch) > fh do py = ay + cy - f32(rch) - 2
+            if px < 0 do px = 0
+            if py < 0 do py = 0
+            fx, fy := f32(int(px)), f32(int(py))
+            render.draw_rect(r, app.out_w, app.out_h, fx - 2, fy - 2, f32(rcw) + 4, f32(rch) + 4, 1.0, true, 0.18, 0.18, 0.22, 1.0, false, 0, 0, 1, 1)
+            render.draw_rect_tex(r, app.out_w, app.out_h, fx, fy, f32(rcw), f32(rch), 1.0, false, 0, 0, 0, 1, !pw.is_xrgb, 0.0, 0.0, 1.0, 1.0, pw.tex_id)
+            if app.m3b_popup_seen_log == 0 {
+                app.m3b_popup_seen_log = 1
+                fmt.printf("[tessera] IME candidate popup drawn: id=%d size=%dx%d at (%.0f,%.0f)\n", ime_pid, rcw, rch, fx, fy)
+            }
+        }
+    }
+    if ime_pid != 0 do app.m3b_ime_popup_drawn = true
 
     if dump_frame_path != "" && !dump_frame_saved {
         if now_since_start_ms() >= dump_at_ms {
@@ -1112,7 +1346,10 @@ main :: proc() {
             cfg_arg = args[i+1]
         } else if args[i] == "--m3-test" {
             app.m3_test = true
-            app.self_test = true
+        } else if args[i] == "--m3b-test" {
+            app.m3b_test = true
+        } else if args[i] == "--fcitx" {
+            app.m3b_use_fcitx = true
         } else if args[i] == "--socket" && i + 1 < len(args) {
             socket_name_arg = strings.clone_to_cstring(args[i+1], context.temp_allocator)
         } else if args[i] == "--spawn-foot" {
@@ -1188,6 +1425,19 @@ main :: proc() {
         on_layer_need_configure = on_layer_need_configure,
     }
     shim.ts_server_set_layer_hooks(app.server, &layer_hooks, nil)
+
+    sub_hooks := shim.Sub_Hooks{
+        on_subsurface_created   = on_sub_created,
+        on_subsurface_position  = on_sub_position,
+        on_subsurface_destroyed = on_sub_destroyed,
+    }
+    shim.ts_server_set_sub_hooks(app.server, &sub_hooks, nil)
+
+    ime_hooks := shim.Ime_Hooks{
+        on_ime_popup_created = on_ime_popup_created,
+        on_ime_cursor_rect   = on_ime_cursor_rect,
+    }
+    shim.ts_server_set_ime_hooks(app.server, &ime_hooks, nil)
     shim.ts_server_set_sighup_callback(app.server, reload_config_cb, nil)
 
     // Configuration file: explicit --config > $XDG_CONFIG_HOME/... > ~/.config/... > /etc/xdg/...
@@ -1251,8 +1501,12 @@ main :: proc() {
     if app.auto_spawn_foot {
         shim.ts_server_add_timer(app.server, 1200, auto_spawn_once_cb, nil)
     }
-    if app.self_test {
+    if app.self_test || app.m3_test {
         shim.ts_server_add_timer(app.server, 1500, self_test_timer_cb, nil)
+    }
+    if app.m3b_test {
+        app.self_test_failed = false
+        shim.ts_server_add_timer(app.server, 1500, m3b_self_test_cb, nil)
     }
 
     fmt.println("tessera M2 nested server running.")
@@ -1645,6 +1899,201 @@ m3_self_test_cb :: proc(data: rawptr) -> c.int {
                 }
             } else {
                 m3_fail("clip-paste result file missing")
+                return 1
+            }
+        }
+        fmt.println("[self-test] PASS")
+        shim.ts_server_stop(app.server)
+        return 1
+    }
+    return 0
+}
+
+m3b_ticks := 0
+m3b_sub_ok := false
+m3b_ime_ok := false
+m3b_preedit_seen := false
+
+m3b_fail :: proc(msg: string) {
+    fmt.eprintf("[m3b-test] FAIL: %s\n", msg)
+    app.self_test_failed = true
+    shim.ts_server_stop(app.server)
+}
+
+run_m3b_logged_client :: proc(mode, tag: string, iters: int) {
+    bin := find_test_binary("m3b_client")
+    if bin == "" {
+        m3b_fail("m3b_client binary not found")
+        return
+    }
+    log_path, _ := strings.concatenate({"/tmp/tessera-m3b-", tag, ".log"}, context.temp_allocator)
+    b_c := strings.clone_to_cstring(bin, context.temp_allocator)
+    m_c := strings.clone_to_cstring(mode, context.temp_allocator)
+    i_str := fmt.tprintf("%d", iters)
+    cmd := strings.clone_to_cstring(fmt.tprintf(`"%s" "%s" "%s" > "%s" 2>&1`, bin, mode, i_str, log_path), context.temp_allocator)
+    pid := shim.ts_spawn_command(cstring(&app.socket_name[0]), cmd)
+    fmt.printf("[m3b-test] spawned %s via command pid=%d cmd=%s\n", mode, pid, cmd)
+}
+
+m3b_phase: int
+m3b_phase_ticks: int
+m3b_key_idx: int
+m3b_romaji: [10]u32 = {37, 24, 49, 49, 23, 46, 35, 23, 35, 30}
+
+m3b_self_test_cb :: proc "c" (data: rawptr) -> c.int {
+    context = runtime.default_context()
+    m3b_ticks += 1
+    m3b_phase_ticks += 1
+
+    switch m3b_phase {
+    case 0: // Spawn subsurface client
+        run_m3b_logged_client("subsurface", "sub", 220)
+        m3b_phase = 1; m3b_phase_ticks = 0
+    case 1: // Verify subsurface and start IM (fake-im or fcitx5)
+        if m3b_phase_ticks < 2 do return 0
+        for i in 0..<app.win_count {
+            w := &app.windows[i]
+            if w.is_subsurface {
+                fmt.printf("[m3b-test] subsurface id=%d parent=%d size=%dx%d pos=(%d,%d) has_buf=%v in_tree=%v tex=%v\n",
+                    w.id, w.sub_parent_id, w.record.width, w.record.height, w.sub_x, w.sub_y, w.record.has_buffer, wm.tree_find_leaf(&app.tree, w.id) >= 0, w.tex_uploaded)
+                if w.sub_x == 50 && w.sub_y == 40 && w.record.has_buffer && w.tex_uploaded && !wm.window_mapped(w.record) {
+                    m3b_sub_ok = true
+                }
+            }
+        }
+        if !m3b_sub_ok {
+            m3b_fail("subsurface not composited (pos/buffer mismatch)")
+            return 1
+        }
+        if app.m3b_use_fcitx {
+            FR := os.get_env("TESSERA_FCITX5_ROOT", context.temp_allocator)
+            if FR == "" { FR = fmt.tprintf("%s/.tessera-dev/fcitx5-root", os.get_env("HOME", context.temp_allocator)) }
+            parent_rt := os.get_env("XDG_RUNTIME_DIR", context.temp_allocator)
+            wayland_abs := strings.concatenate({parent_rt, "/", string(cstring(&app.socket_name[0]))}, context.temp_allocator) or_else ""
+            if os.exists(wayland_abs) { os.set_env("TESSERA_PARENT_WAYLAND_ABS", wayland_abs) }
+            hm := os.get_env("HOME", context.temp_allocator)
+            fr_lib := strings.concatenate({FR, "/usr/lib/x86_64-linux-gnu"}, context.temp_allocator) or_else FR
+            fr_addon := strings.concatenate({FR, "/usr/lib/x86_64-linux-gnu/fcitx5"}, context.temp_allocator) or_else FR
+            fr_share := strings.concatenate({FR, "/usr/share/fcitx5:/usr/share/fcitx5"}, context.temp_allocator) or_else FR
+            xdg_data := strings.concatenate({FR, "/usr/share:/usr/share"}, context.temp_allocator) or_else "/usr/share"
+            cfg_home := strings.concatenate({hm, "/.tessera-dev/fc-test-config"}, context.temp_allocator) or_else hm
+            fr_bin := strings.concatenate({FR, "/usr/bin/fcitx5"}, context.temp_allocator) or_else FR
+            fr_remote := strings.concatenate({FR, "/usr/bin/fcitx5-remote"}, context.temp_allocator) or_else FR
+            fr_mozcsrv := strings.concatenate({FR, "/usr/lib/mozc/mozc_server"}, context.temp_allocator) or_else ""
+            script := strings.concatenate({
+                "export XDG_RUNTIME_DIR=", hm, "/.tessera-dev/xdg-run-fc; mkdir -p -m 700 \"$XDG_RUNTIME_DIR\"; ",
+                "if [ -n \"$TESSERA_PARENT_WAYLAND_ABS\" ]; then export WAYLAND_DISPLAY=\"$TESSERA_PARENT_WAYLAND_ABS\"; fi; ",
+                "export LD_LIBRARY_PATH=", fr_lib, ":$LD_LIBRARY_PATH FCITX_ADDON_DIRS=", fr_addon,
+                " FCITX_DATA_DIRS=", fr_share, " XDG_DATA_DIRS=", xdg_data,
+                " XDG_CONFIG_HOME=", cfg_home, " GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx; ",
+                "exec dbus-run-session -- sh -c '", fr_bin, " -D --disable xcb,xim,notificationitem > /tmp/tessera-m3b-fcitx5.log 2>&1 & FP=$!; sleep 3; ", fr_remote, " -s mozc; wait $FP'",
+            }, context.temp_allocator) or_else ""
+            cmd := strings.clone_to_cstring(script, context.temp_allocator)
+            app.m3b_fcitx_pid = shim.ts_spawn_command(cstring(&app.socket_name[0]), cmd)
+            fmt.printf("[m3b-test] spawned fcitx5 pid=%d root=%s\n", app.m3b_fcitx_pid, FR)
+        } else {
+            run_m3b_logged_client("fake-im", "fakeim", 260)
+        }
+        m3b_phase = 2; m3b_phase_ticks = 0
+    case 2: // Spawn text_input client and focus it
+        run_m3b_logged_client("ime-client", "ime", 260)
+        m3b_phase = 3; m3b_phase_ticks = 0
+    case 3: // Focus our IME client first, then wait for IM keyboard grab
+        target_id: u64 = 0
+        for i in 0..<app.win_count {
+            w := &app.windows[i]
+            if w.is_toplevel && wm.window_mapped(w.record) && w.sub_parent_id == 0 {
+                if w.record.width == 500 || w.record.height == 260 { target_id = w.id }
+            }
+        }
+        if target_id == 0 {
+            if m3b_phase_ticks > 20 { m3b_fail("IME client window not mapped"); return 1 }
+            return 0
+        }
+        if app.focused_id != target_id { focus_window(target_id) }
+        if shim.ts_ime_has_keyboard_grab(app.server) == 0 {
+            if m3b_phase_ticks > 20 { m3b_fail("timed out waiting for IM keyboard grab"); return 1 }
+            return 0
+        }
+        m3b_key_idx = 0
+        if app.m3b_use_fcitx {
+            m3b_phase = 4; m3b_phase_ticks = 0
+        } else {
+            shim.ts_keyboard_send_key(app.server, 30, 1, 6000)
+            shim.ts_keyboard_send_key(app.server, 30, 0, 6030)
+            m3b_phase = 4; m3b_phase_ticks = 0
+        }
+    case 4: // Feed one romaji key per timer tick so mozc keeps up
+        if app.m3b_use_fcitx {
+            if m3b_phase_ticks < 1 do return 0
+            m3b_phase_ticks = 0
+            if m3b_key_idx < len(m3b_romaji) {
+                k := m3b_romaji[m3b_key_idx]
+                tms := u32(11000 + m3b_key_idx * 150)
+                shim.ts_keyboard_send_key(app.server, k, 1, tms)
+                shim.ts_keyboard_send_key(app.server, k, 0, tms + 50)
+                m3b_key_idx += 1
+                return 0
+            }
+            m3b_phase = 5; m3b_phase_ticks = 0
+            return 0
+        }
+        shim.ts_keyboard_send_key(app.server, 49, 1, 6100)
+        shim.ts_keyboard_send_key(app.server, 49, 0, 6130)
+        m3b_phase = 5; m3b_phase_ticks = 0
+    case 5: // Save candidate window frame, then convert + commit
+        if m3b_phase_ticks < 2 do return 0
+        if dump_frame_path != "" {
+            save_frontbuffer_ppm(dump_frame_path)
+        }
+        if app.m3b_use_fcitx {
+            // Space to convert to kanji candidates, then Return to commit
+            shim.ts_keyboard_send_key(app.server, 57, 1, 15000)
+            shim.ts_keyboard_send_key(app.server, 57, 0, 15060)
+            m3b_phase = 6; m3b_phase_ticks = 0
+            return 0
+        }
+        m3b_phase = 7; m3b_phase_ticks = 0
+    case 6: // Verify frame after conversion, then commit
+        if m3b_phase_ticks < 2 do return 0
+        if dump_frame_path != "" {
+            save_frontbuffer_ppm(dump_frame_path)
+        }
+        shim.ts_keyboard_send_key(app.server, 28, 1, 15200)
+        shim.ts_keyboard_send_key(app.server, 28, 0, 15250)
+        m3b_phase = 7; m3b_phase_ticks = 0
+    case 7: // Verify results
+        if m3b_phase_ticks < 2 do return 0
+        log_data, err := os.read_entire_file("/tmp/tessera-m3b-ime.log", context.temp_allocator)
+        txt := err == nil ? string(log_data) : ""
+        fmt.printf("[m3b-test] ime log:\n%s\n", txt)
+        m3b_ime_ok = strings.contains(txt, "TI_ENTER") && strings.contains(txt, "TI_DONE")
+        m3b_preedit_seen = strings.contains(txt, "TI_PREEDIT")
+        has_commit := strings.contains(txt, "TI_COMMIT_STRING") && !strings.contains(txt, "TI_COMMIT_STRING text=''")
+        fmt.printf("[m3b-test] subsurface_ok=%v ime_ok=%v preedit_seen=%v commit_seen=%v popup_drawn=%v\n",
+            m3b_sub_ok, m3b_ime_ok, m3b_preedit_seen, has_commit, app.m3b_ime_popup_drawn)
+        if app.m3b_use_fcitx {
+            if !m3b_ime_ok || !m3b_preedit_seen || !has_commit {
+                fc_log, _ := os.read_entire_file("/tmp/tessera-m3b-fcitx5.log", context.temp_allocator)
+                sfc := string(fc_log)
+                if len(sfc) > 3000 do sfc = sfc[len(sfc)-3000:]
+                fmt.printf("[m3b-test] fcitx5 log tail:\n%s\n", sfc)
+                m3b_fail("fcitx5 did not produce Japanese preedit and commit")
+                return 1
+            }
+            if !app.m3b_ime_popup_drawn {
+                fmt.println("[m3b-test] WARN: input popup not observed in draw pass (checking frame later)")
+            }
+        } else {
+            im_log, _ := os.read_entire_file("/tmp/tessera-m3b-fakeim.log", context.temp_allocator)
+            fmt.printf("[m3b-test] fake-im log:\n%s\n", string(im_log))
+            has_nihongo := strings.contains(txt, "TI_COMMIT_STRING text='NIHONGO'")
+            if !m3b_ime_ok || !m3b_preedit_seen || !has_nihongo {
+                m3b_fail("fake IM preedit/commit flow incomplete")
+                return 1
+            }
+            if !app.m3b_ime_popup_drawn {
+                m3b_fail("input popup surface was not drawn")
                 return 1
             }
         }
