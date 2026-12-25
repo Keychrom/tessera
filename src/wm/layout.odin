@@ -8,6 +8,7 @@ Layout_Kind :: enum {
     Master_Stack,
     Monocle,
     BSP,
+    Grid,
 }
 
 Window_Slot :: struct {
@@ -38,6 +39,27 @@ compute_layout :: proc(ids: []u64, area: Usable_Area, kind: Layout_Kind, out_rec
     case .BSP:
         // Fallback for direct compute_layout callers: balanced vertical/horizontal split
         for i in 0..<n do out_rects[i] = area.rect
+    case .Grid:
+        // Near-square grid: rows = ceil(sqrt(n)), cols = ceil(n / rows).
+        // Fills row by row in deterministic order; last row packs from the left.
+        cols := 1
+        for cols * cols < len(ids) do cols += 1
+        rows := (len(ids) + cols - 1) / cols
+        gap := area.gap
+        each_w := (area.rect.w - f32(cols - 1) * gap) / f32(cols)
+        each_h := (area.rect.h - f32(rows - 1) * gap) / f32(rows)
+        if each_w < 1 do each_w = 1
+        if each_h < 1 do each_h = 1
+        for i in 0..<n {
+            r := i / cols
+            c := i % cols
+            out_rects[i] = Rect{
+                x = area.rect.x + f32(c) * (each_w + gap),
+                y = area.rect.y + f32(r) * (each_h + gap),
+                w = each_w,
+                h = each_h,
+            }
+        }
     case .Monocle:
         for i in 0..<n do out_rects[i] = area.rect
 

@@ -1,5 +1,7 @@
-# Waylandコンポジター 設計書（公開版 v0.8）
+# Waylandコンポジター 設計書（公開版 v0.9）
 
+> **進捗メモ（v0.9）**: M5 の独自性本実装を完了した。窓ごとに一度オフスクリーン FBO へ描いてからフラグメントシェーダー（SDF 角丸・任意の9タップブラー・フェード／スケール）で合成する **2 パス描画**（`[effects]` で無効化可能）、ワールド↔画面の逆変換を通す **空間カメラと `Alt+V` の Overview（俯瞰）モード**、ブランチ分割比率を直接編集する **`Alt+L` の Layout_Edit モード**、`Alt+G` の **Grid タイル配置**を実装。4 モード（Normal／Move_Resize／Overview／Layout_Edit）の枠線色分けを統一した。詳細と検証結果は §14 に記載。
+>
 > **進捗メモ（v0.8）**: M4 の TTY 実機バックエンド（`libseat` + `libdrm` atomic/KMS + `gbm` + `EGL_PLATFORM_GBM_KHR` + `libinput` + `xkbcommon`）を `--backend tty`（または `--tty`）として実装した（`c_shim/tty_shim.c`）。あわせて `zxdg_output_manager_v1`（v3）と、compositor の 1 フレーム提示後に `wl_callback.done` を返す方式へのフレームコールバック延期を実装し、Waybar と Quickshell の両方が nested で正しく描画されることを画像で確認した。M4 の詳細と検証範囲・制約は §13 に記載する。
 
 > **進捗メモ（v0.6）**: M0（最小 global 公開）・M1（nested バックエンド＋GLES3 SHM 合成＋`xdg-shell`）・M2（コンテナツリー・モード状態機械・バネ物理・`xdg_popup`）に続き、**M3a（TOML 設定ファイルとライブリロード・`wlr-layer-shell` による背景／パネル配置・`wl_data_device` および `zwp_primary_selection` によるコピペ）**を完了した。M1 の記録は §9、M2 は §10、M3a の設計判断と検証結果は §11 に記載する。IME（text-input-v3 / input-method-v2）とサブサーフェス合成は M3b へ送る。
@@ -552,3 +554,79 @@ M3 を一度に実装すると検証対象が大きくなりすぎるため、�
   - `--m3b-test`（擬似 IM・サブサーフェス）: PASS（exit 0）
   - `--m3b-test --fcitx`（実 fcitx5＋mozc による日本語入力・変換候補窓描画）: PASS（exit 0）
   - `odin test src/wm`（12 件）・`odin test src/config`（3 件）・`odin test src/anim`（2 件）: すべて PASS
+
+---
+
+## 14. M5 実装の設計記録（2パスシェーダー・空間カメラ・Grid・4モード）
+
+### 14.1 2パス FBO 合成と `[effects]`（柱 2: シェーダー）
+
+- `src/render/renderer.odin` に `Offscreen_Target{fbo, tex, w, h}` のプール（`offscreen: map[u64]Offscreen_Target`）を追加し、窓（`key = surface_id`）ごとに専用の FBO を再利用する。テクスチャの確保・`TexImage2D` は新規作成時とサイズ変更時のみで、毎フレームの再確保を行わない（メモリ再割当の抑制）。
+- 手順:
+  1. `begin_surface_offscreen(r, key, tex_w, tex_h)` で FBO を bind し `glViewport(0,0,tex_w,tex_h)`・透明クリア。ターゲットサイズ `(tex_w, tex_h)` を `screen_w/screen_h` に渡すことで、既存の `draw_rect_tex` をそのままオフスクリーン内へ描けるようにした（NDC 変換がターゲット解像度基準になるため）。
+  2. オフスクリーン内へ窓テクスチャと、それに紐づくサブサーフェス群（`draw_subsurfaces_mapped`）を描く。foot のように装飾（タイトルバー）や影を複数の subsurface に分けて描くクライアントがあるため、親テクスチャと同じスケール・原点へマッピングして FBO にまとめることで、窓全体を1枚のカードとして角丸・スケール・減光できる。単純に画面座標の subsurface を後から上描きすると縮小・角丸が崩れるため、この統合が必要だった。
+  3. `end_surface_offscreen` でデフォルト FBO（`0`）と画面 viewport へ戻し、`blit_surface_fbo`（専用 `fx_program`）で画面へ合成する。
+- フラグメントシェーダー（`FX_FRAGMENT_SHADER_SRC`）:
+  - **SDF 角丸**: `u_srcpx` にはソースではなく画面上の描画先矩形サイズ `(w, h)` を渡し、ローカルピクセル座標 `v_local_px` から符号付き距離を求めて `smoothstep(-0.75, 0.75, dist)` でアンチエイリアス付きマスクを作る。ズーム・縮小時も角丸半径が画面上のピクセルで正確になる。窓の外枠（border）側も同じ `zoom_k` スケールの半径を使う。
+  - **UV の向き**: FBO 内に描いた内容は `pos.y = 0`（画面上端）が GL の `v = 1` に来るため、画面側で上から下へ描く FX 頂点シェーダーでは `v_uv.y = mix(u_uv.y, u_uv.w, 1.0 - pos.y)` と反転させる。これを忘れると上下反転した窓が合成される（実際に初回検証で反転を検出し修正した）。
+  - **ブラー**: `u_blur > 0` のとき 9 タップ（中心 0.24、軸方向 0.12×4、斜め 0.07×4）で窓コンテンツ自体をぼかす（背景の背後ぼかし blur-behind ではない点に注意）。既定では `blur = false`（負荷と文字の可読性のため）。
+  - **premultiplied アルファ**: 最終出力は `out_color = acc * (u_alpha * mask)` で乗算済みアルファとしてブレンドする。非選択窓の減光（Overview で `alpha *= 0.72`）やオープンフェードもこの 1 箇所で処理する。
+- `[effects]` 設定（`src/config/config.odin`）:
+  - `enabled`（既定 `true`）: `false` なら FBO を経由せず従来の直接 1 パス描画（`draw_rect_tex`）のみに戻る。シェーダー効果を切れば通常のタイリング WM と同じ描画経路になる（M5 の完了条件）。
+  - `corner_radius`（既定 `10`、`0..64`）、`blur`（既定 `false`）、`blur_strength`（既定 `4.0`、`0.5..16`）、`open_fade`（既定 `true`）。
+- **open_fade**: 新規マップ窓には専用のバネ `open_spring`（`0 -> 1`）を持たせ、進行度 `t` から `alpha = 0.25 + 0.75*t`、`scale = 0.94 + 0.06*t` を算出する。窓の中心を基準にスケールするため、レイアウト確定位置をずらさずにフェードインできる。`open_fade = false` または `enabled = false` なら `alpha = 1, scale = 1` に固定する。
+
+### 14.2 空間カメラと Overview（柱 3: 空間表現）とヒットテスト
+
+- `src/scene/camera.odin` に純粋関数を実装:
+  - `Camera{cx, cy, zoom, out_w, out_h}`: `screen = (world - center) * zoom + out/2` のアフィン変換。
+  - `world_to_screen_pt` / `screen_to_world_pt`（逆変換）/ `world_to_screen_rect` / `screen_to_world_rect`。
+  - `fit_bounds_camera` と `fit_viewport_camera`（パネル等を除いた usable area 内にワークスペース外接矩形をマージン付きで収める中心・ズームを解く）。
+- カメラの `out_w`/`out_h` は毎フレームのスプリング更新時に実出力サイズを反映する（未設定だと変換が 0 スケールに潰れる）。
+- カメラのパラメータ（中心 `cx, cy` とズーム `zoom`）はそれぞれ独立したスプリング（`cam_sx`, `cam_sy`, `cam_sz`）で補間する。ズームの剛性は `pos_stiffness * 2.5`、減衰は `pos_damping * 1.4` とし、安定到達を速くした。**補間継続フラグ `cam_active` を `any_active` に合成して `app.springs_dirty` へ返す**（初回実装では返り値にカメラバネが含まれず、`springs_dirty` が窓バネの状態で上書きされてカメラ補間中に再描画が止まる不具合があった。修正後は約 1 秒で `z = 1.000 -> 0.733` へ収束する）。
+- **Overview モード**（`Alt+V` で入場）:
+  - カメラターゲットは全マップ窓（`spring_*.target` の論理タイル矩形）の外接矩形を usable area にマージン 96px で収める `fit_viewport_camera` の結果に、最大ズーム上限 `0.80` を掛けたもの。
+  - 非選択窓は `alpha = 0.72` に減光し、選択中の窓（`app.focused_id`）だけを明るく保つ。パネル・バー（layer-shell）は画面固定でズーム対象外とする。
+  - `h/j/k/l` または矢印キーで選択ハイライトを動かす。このとき `app.focused_id`（視覚ハイライト）だけを変更し、クライアントへの Wayland キーボードフォーカスはまだ移さない。`Enter`／左クリック／`Alt+V`（`.Overview_Select`）で確定して `exit_overview(true)`（選択窓へフォーカス確定・カメラを 1 倍へ復帰）、`Esc`（`.Overview_Cancel`）で `exit_overview(false)`（入場前の `overview_saved_focus` へ復帰して閉じる）。
+  - Overview 中はモーダルとして未割当キーをクライアントへ流さない。マウスホイールは無視し、左クリックは `ptr_hit_test_cam` で選んだ窓を即座に確定フォーカスする。
+- **ポインタの逆変換**: 通常時の `ptr_hit_test` はスクリーン座標を `scene.screen_to_world_pt(app.cam, ...)` でワールド座標へ戻してからタイル窓を判定する（layer 面は画面固定のためスクリーン座標のまま判定）。サーフェスローカル座標（`surf_x/surf_y`）も同じ逆変換後のワールド座標から引くことで、ズーム状態でもカーソル位置とクライアント入力位置が一致する。Overview 中は画面上に縮小表示された窓の矩形（`visual_screen_rect`）とスクリーン座標を直接比較して選ぶ。
+- サブサーフェスは `draw_subsurfaces_mapped` で親窓の描画矩形にマッピングされるため、Overview の縮小表示でも装飾や子面が親窓から浮かない（旧 `draw_subsurfaces_for` は画面絶対座標で描くため縮小時に位置が合わない問題があった）。
+
+### 14.3 Grid 配置（柱 4: 自作タイルルール）
+
+- `Layout_Kind`／`config.Layout_Style` に `Grid` を追加し、TOML `[general] layout = "grid"` および `Alt+G`（`.Toggle_Grid`）での切替（`Grid` ↔ `Master_Stack`）に対応した。
+- 配置は純粋関数 `compute_layout(ids, area, .Grid, out)`:
+  - 列数 `cols` は `cols*cols >= n` を満たす最小整数（近方形グリッド）、行数 `rows = ceil(n / cols)`。
+  - 各セルの幅・高さは `(area - (cols-1)*gap) / cols`、`(area - (rows-1)*gap) / rows`。左上から行優先で並べ、最後の行が空いた場合は左詰めとする（4 枚なら 2×2、3 枚なら上 2・下 1 の 2×2 セル占有）。
+  - `tree.odin` の `tree_compute_rects` は `.Master_Stack, .Grid` を同じ `compute_layout` 経路へ流す。`main.odin` の `compute_tiled_rects` も `.Monocle` と同様にマップ順の `ids` で `compute_layout(..., .Grid, ...)` を呼ぶ。
+
+### 14.4 Layout_Edit モードと 4 モードの色分け（柱 5: モード操作）
+
+- `wm.Mode` に `Overview`・`Layout_Edit` を追加し、`resolve_mode_binding` を 4 モード対応に拡張した。
+- `Layout_Edit`（`Alt+L` で入場）: 通常モードで扱いにくい「リサイズ操作の反復」を独立モードに切り出したもの。修飾キーなしの `h/l`（`Shift` なし）で水平分割の縮小・拡大、`j/k` で垂直分割の縮小・拡大（Master_Stack では `master_ratio` の変更、それ以外は `wm.tree_resize_focused` による対象ブランチの `ratio` 変更）を行う。`Esc`／`Enter`／`Alt+L` で `Normal` に戻る。モード中は未割当キーをクライアントへ流さない。
+- `mode_accent_color()` にモード別の枠線色を集約:
+  - `Normal`: 設定の `border_normal`（既定 `#59b3ff`、水色）
+  - `Move_Resize`: 琥珀色 `(1.0, 0.62, 0.15)`（フォーカス枠幅 +2px）
+  - `Overview`: 紫 `(0.74, 0.48, 1.0)`（フォーカス枠幅 +2px）
+  - `Layout_Edit`: 緑 `(0.35, 0.88, 0.48)`（フォーカス枠幅 +2px）
+- あわせて `wm/tree.odin` の `tree_compute_rects` が `switch kind` で `.BSP` を網羅していなかったコンパイラエラー（`odin test` で検出）を修正し、`case .BSP` では `tree_compute_bsp` へフォールバックするようにした。
+
+### 14.5 M5 の検証結果（WSL2 / WSLg nested・llvmpipe）
+
+- 単体テスト（`odin test`）: `src/wm` 15 件（Grid 2 件・M5 バインド 1 件を追加）、`src/config` 5 件（`[effects]` 有効・無効・範囲外拒否の 2 件を追加）、`src/anim` 2 件、`src/scene` 4 件（カメラ正逆変換・bounds フィット・矩形逆変換・usable area フィット）— **すべて PASS**。
+- M5 専用統合セルフテスト `./build/tessera --m5-test`（約 14 秒、終了コード 0、`[self-test] PASS`）:
+  1. `foot` を 4 枚 spawn し `[effects]` 有効（`corner_radius = 14`）の 2 パス FBO 合成画面を保存（`/tmp/m5_1_effects.ppm`）。2 パス描画回数 `fx_draws_last_frame = 4`（直描き `direct = 0`）を確認。続けて `blur = true`（`blur_strength = 3.0`）の 9 タップブラー経路も描画して保存（`/tmp/m5_1b_blur.ppm`）。保存画像を目視し、テクスチャの上下向き・文字・角丸・ブラーが正しいことを確認した。
+  2. `Alt+V` の解決（`.Toggle_Overview`）で Overview へ入場し、カメラバネが `zoom = 0.733` へ収束すること、逆変換 `screen_to_world_pt` で選んだ窓の画面中心がワールド中心へ戻ることを検証。俯瞰画面（紫枠・非選択窓減光）を `/tmp/m5_2_overview.ppm` へ保存し目視確認。
+  3. `l` キー（`.Focus_Right`）で Overview 内の選択を移動し、モードを維持したまま `Enter` で確定して `mode == .Normal`・選択窓がフォーカスされること、`cam_target_z == 1.0` に戻ることを検証。
+  4. `Alt+G` で `.Grid` に切り替わり、`compute_tiled_rects` が 4 つの非退化 2D セル（異なる x 座標が 2 種・y 座標が 2 種）を返すことを検証。`/tmp/m5_3_grid.ppm` を保存し 2×2 グリッドを目視確認。
+  5. `Alt+L` で `.Layout_Edit` に入り、枠線色が緑（G > R かつ G > B）であること、`l` キーでフォーカス窓の横幅が変化すること（検証ログでは `314.0 -> 339.1`）を確認して `/tmp/m5_4_layout_edit.ppm` を保存。`Esc` で `Normal` に戻ることを確認。
+  6. `[effects] enabled = false` に切り替えると 2 パス描画が 0・直描きが 4 に切り替わることを検証し `/tmp/m5_5_no_effects.ppm` を保存。
+- 既存回帰テスト（M5 変更後・全て PASS、終了コード 0）:
+  - `--self-test --spawn-foot`（M2 タイリング・バネ・モード・ポップアップ・閉窓）: PASS
+  - `--m3-test --config /tmp/tessera-m3-test.toml`（M3a ライブリロード・layer-shell・排他ゾーン・クリップボード）: PASS
+  - `--m3b-test`（M3b 擬似 IM・サブサーフェス）: PASS
+  - `--m3b-test --fcitx`（実 fcitx5 + mozc による日本語 preedit/commit）: PASS
+- **既知の制約**:
+  - ブラーは背景（背後の窓・壁紙）をぼかす blur-behind ではなく、対象窓コンテンツへの 9 タップの簡易ブラーである。高コストなピラミッド多重パスブラーは実装していない。
+  - 2 パス FBO では SHM テクスチャを一度 `tex_w × tex_h` のオフスクリーンに描いてから拡縮するため、縮小時（Overview）はタイトル文字がやや小さくなる（線形フィルタで補間）。
+  - M4 の実機 TTY/KMS 検証・dmabuf・XWayland は引き続き未解決の課題（§13.5 参照）。

@@ -209,10 +209,12 @@ tree_compute_rects :: proc(t: ^Container_Tree, area: Usable_Area, kind: Layout_K
     case .Monocle:
         for i in 0..<out_n do out_rects[i] = area.rect
         return out_n
-    case .Master_Stack, .BSP:
-        compute_layout(ids_buf[:raw_n], area, .Master_Stack, rects_buf[:])
+    case .Master_Stack, .Grid:
+        compute_layout(ids_buf[:raw_n], area, kind, rects_buf[:])
         for i in 0..<out_n do out_rects[i] = rects_buf[i]
         return out_n
+    case .BSP:
+        return tree_compute_bsp(t, area, out_ids, out_rects)
     }
     return 0
 }
@@ -360,4 +362,22 @@ tree_resize_focused :: proc(t: ^Container_Tree, focused_id: u64, axis: Split_Dir
         p = br.parent
     }
     return false
+}
+
+// For Layout_Edit mode: find nearest ancestor branch along axis and report its current ratio
+// and which side of that branch the focused leaf occupies (-1 = left/top child, +1 = right/bottom child, 0 = none).
+tree_focused_branch_info :: proc(t: ^Container_Tree, focused_id: u64, axis: Split_Dir) -> (branch_idx: i32, side: int) {
+    leaf := tree_find_leaf(t, focused_id)
+    if leaf < 0 do return -1, 0
+    child := leaf
+    p := t.nodes[leaf].parent
+    for p >= 0 {
+        br := &t.nodes[p]
+        if br.dir == axis {
+            return p, (br.left == child ? -1 : 1)
+        }
+        child = p
+        p = br.parent
+    }
+    return -1, 0
 }

@@ -7,8 +7,8 @@
 - 言語・描画: **Odin** ＋ **OpenGL ES 3（GLSL ES 3.00）**（C シム最小限併用）
 - 設計の正本: [`DESIGN.md`](./DESIGN.md)
 
-> **Status: M4（TTY バックエンド実装・ビルド／診断確認済み、実機未検証）＋ Waybar・Quickshell 対応 — まだ開発初期**
-> 既存の Wayland セッション内に `tessera` の窓を開き、その中で複数の `foot` がマスター／スタック・BSP・モノクルのツリー配置で並び、スプリングによる位置・サイズ補間・モード操作・ポップアップ表示に加えて、TOML 設定ファイルのライブリロード、layer-shell（外部パネル・壁紙）、クリップボードとプライマリセレクションによるコピペ、サブサーフェス合成、`text-input-v3` ＋ `input-method-v2` による fcitx5 日本語入力が動く段階です。**日常の実用環境で使える状態ではありません**。`--backend tty` による TTY 直接起動（libseat + DRM atomic + GBM + libinput）を実装しましたが、開発環境が WSL（実 DRM コネクタ・物理入力なし）のため **実機 TTY 上の動作は未検証**です。dmabuf・XWayland も未実装です。
+> **Status: M5（2パス FBO シェーダー・空間カメラ Overview・Layout_Edit・Grid）＋ M4（TTY バックエンド実装・ビルド／診断確認済み、実機未検証）＋ Waybar・Quickshell 対応 — まだ開発初期**
+> 既存の Wayland セッション内に `tessera` の窓を開き、その中で複数の `foot` がマスター／スタック・BSP・モノクルのツリー配置で並び、スプリングによる位置・サイズ補間・モード操作・ポップアップ表示に加えて、TOML 設定ファイルのライブリロード、layer-shell（外部パネル・壁紙）、クリップボードとプライマリセレクションによるコピペ、サブサーフェス合成、`text-input-v3` ＋ `input-method-v2` による fcitx5 日本語入力に加え、M5 の 2 パス FBO シェーダー効果（角丸・ブラー・フェード）、`Alt+V` の空間カメラ Overview（俯瞰）、`Alt+L` の Layout_Edit モード、`Alt+G` の Grid 配置が動く段階です。**日常の実用環境で使える状態ではありません**。`--backend tty` による TTY 直接起動（libseat + DRM atomic + GBM + libinput）を実装しましたが、開発環境が WSL（実 DRM コネクタ・物理入力なし）のため **実機 TTY 上の動作は未検証**です。dmabuf・XWayland も未実装です。
 
 ---
 
@@ -22,7 +22,8 @@ It does **not** use `wlroots` or `Smithay`: protocol semantics, SHM surface mana
 - Runs inside an existing Wayland session (`XDG_RUNTIME_DIR` / `WAYLAND_DISPLAY`) as a regular `xdg_toplevel` window backed by `wl_egl_window` + EGL/GLES3.
 - Exposes its own Wayland socket with `wl_compositor` (v4), `wl_output` (v3), `wl_seat` (v7, keyboard + pointer), `wl_shm` (internal `libwayland-server`), `xdg_wm_base` (v5, with ping/pong liveness check), `zxdg_decoration_manager_v1` (client-side decoration), `wl_subcompositor` (v1, sync/desync subsurfaces), `zwlr_layer_shell_v1` (v5), `wl_data_device_manager` (v3), and `zwp_primary_selection_device_manager_v1` (v1).
 - **Container tree (`src/wm/tree.odin`)**: pure Odin binary tree with `Split_Dir` (`Horizontal` / `Vertical`) and `ratio` per branch, removal collapsing, directional focus (`focus_in_direction`), tree move/swap (`tree_move_focused` / `tree_swap_leaves`) and subtree ratio resizing (`tree_resize_focused`).
-- **Layouts**: `Master_Stack` (default, `master_ratio` adjustable), `Monocle` (`Alt+M`), and pure-tree **BSP** (`Alt+B` inserts tree splits along horizontal/vertical branches).
+- **Layouts**: `Master_Stack` (default, `master_ratio` adjustable), `Monocle` (`Alt+M`), pure-tree **BSP** (`Alt+B`), and **Grid** (`Alt+G`, near-square row-major cells).
+- **M5 additions**: 2-pass offscreen FBO compositing with rounded-corner SDF mask, optional 9-tap blur and open-fade (`[effects]` section, `enabled = false` falls back to direct 1-pass blitting); spatial `Camera` (`src/scene/camera.odin`) with inverse-transform pointer mapping and spring-animated `Overview` (`Alt+V`); branch-ratio `Layout_Edit` mode (`Alt+L`); four mode colors (Normal cyan, Move_Resize amber, Overview violet, Layout_Edit green).
 - **Modal operation**: `Normal` mode (cyan focus border) and `Move_Resize` mode (amber border, 3px) managed by a pure state machine (`resolve_mode_binding`). Plain `hjkl`/arrows swap/move the focused window; `Shift+hjkl` resizes splits.
 - **Springs**: logical geometry commits immediately, while rendered rectangles are interpolated by 4 independent springs per window (`spring_x/y/w/h`). Position springs use `stiffness=300, damping=32` (brisk, near-critically damped) and size springs use `stiffness=170, damping=28` (gentler to reduce text distortion).
 - **Popups**: `xdg_popup` surfaces (with `xdg_positioner` anchor/gravity/offset and `reposition`) are composited above tiling toplevels. Clicking outside a popup sends `xdg_popup.popup_done` to dismiss it.
@@ -44,6 +45,15 @@ It does **not** use `wlroots` or `Smithay`: protocol semantics, SHM surface mana
 | Normal | `Alt+Left/Right/Up/Down` | Directional focus (geometry-based) |
 | Normal | `Alt+M` | Toggle `Monocle` (returns to `Master_Stack`) |
 | Normal | `Alt+B` | Toggle `BSP` (returns to `Master_Stack`) |
+| Normal | `Alt+G` | Toggle `Grid` (returns to `Master_Stack`) |
+| Normal | `Alt+V` | Enter `Overview` (camera zooms out, violet border, non-selected windows dimmed) |
+| Overview | `H` / `J` / `K` / `L` or arrows (no Mod) | Move selection highlight between windows (client keyboard focus stays put) |
+| Overview | `Enter` / `Alt+V` / Left click | Confirm selection, focus that window, and return camera to 1x (`Normal`) |
+| Overview | `Esc` | Cancel Overview and restore focus to the window selected before entering |
+| Normal | `Alt+L` | Enter `Layout_Edit` mode (green border) |
+| Layout_Edit | `H` / `L` (or Left / Right) | Shrink / grow horizontal split (`master_ratio` or BSP branch ratio) |
+| Layout_Edit | `K` / `J` (or Up / Down) | Grow / shrink vertical split |
+| Layout_Edit | `Esc` / `Enter` / `Alt+L` | Exit `Layout_Edit` mode (back to `Normal`) |
 | Normal | `Alt+R` | Enter `Move_Resize` mode (amber border) |
 | Move/Resize | `H` / `J` / `K` / `L` or arrows (no Shift) | Move/swap focused window in that direction |
 | Move/Resize | `Shift+H` / `Shift+L` (or arrows) | Shrink / grow horizontal split (`master_ratio` in Master_Stack) |
@@ -84,7 +94,7 @@ wlroots も Smithay も使わず、Wayland プロトコルの意味論・合成�
 - **ポップアップ表示と外側クリック解除**: `xdg_positioner` の anchor / gravity / offset に従って計算した座標へ `xdg_popup` を最前面に重ねて描画します。`reposition` にも対応し、ポップアップ外の左クリックで `popup_done` を送って閉じます。
 - **ポインタのルーティング**: 画面上の見た目の矩形（スプリング中の位置を含む）でヒットテストを行い、ポップアップを優先しつつサーフェスローカル座標に変換して `enter` / `motion` / `button` / `axis` を送ります。
 - **TOML 設定とライブリロード（M3a）**: `gap`、`master_ratio`、`layout`、バネの `stiffness` / `damping`、`enabled`（アニメーション切替）、`border_width`、`focus_border_color`、`modifier.key`（`Alt` / `Super`）、`[[bindings]]` の `spawn` を設定ファイルから変更できます。保存の監視（400ms 間隔の mtime チェック）と `SIGHUP` で再読込し、構文エラーや値域外（例: `gap = 9999`）のときは前の設定を維持します。
-- **layer-shell（M3a）**: `waybar` などの外部バーや壁紙クライアント向けに `zwlr_layer_shell_v1` を実装しています。4 レイヤー（`background` / `bottom` / `top` / `overlay`）、アンカー指定のサイズ決定、`set_exclusive_zone` によるタイル用の利用可能領域（usable area）の縮小、初回 `configure` と `ack_configure` の同期に対応しています。layer 窓はタイルツリーに入りません。
+- **M5（2パス FBO・空間カメラ Overview・Grid・Layout_Edit）**: 窓ごとに一度オフスクリーン FBO へ描いてから専用シェーダーで画面へ合成する 2 パス描画（SDF 角丸・任意の 9 タップブラー・open 時のフェード＆スケール）を追加しました。`[effects] enabled = false` にすれば従来の直接 1 パス描画だけになります。`Alt+V` の Overview ではカメラが引いて全窓を俯瞰し、非選択窓を少し暗くして選択中の窓を紫の枠線で強調します（`hjkl`／矢印で選択移動、`Enter`／クリック／`Alt+V` で確定、`Esc` でキャンセル）。`Alt+L` の Layout_Edit では緑の枠線が付き、`h/j/k/l`（修飾キーなし）で分割比率を直接編集できます。`Alt+G` で Grid（近方形の格子配置）とマスター／スタックを切り替えられます。 `waybar` などの外部バーや壁紙クライアント向けに `zwlr_layer_shell_v1` を実装しています。4 レイヤー（`background` / `bottom` / `top` / `overlay`）、アンカー指定のサイズ決定、`set_exclusive_zone` によるタイル用の利用可能領域（usable area）の縮小、初回 `configure` と `ack_configure` の同期に対応しています。layer 窓はタイルツリーに入りません。
 - **コピペ・プライマリセレクション（M3a）**: `wl_data_device`（`text/plain` 等）と `zwp_primary_selection`（中クリック貼り付け用）の両方に対応し、通常のテキストクリップボード操作が動きます（ドラッグ＆ドロップは未対応）。
 
 ### ライセンスと参考実装のルール
@@ -165,6 +175,7 @@ mkdir -p build
 odin test src/wm -out:build/test-wm
 odin test src/anim -out:build/test-anim
 odin test src/config -out:build/test-config
+odin test src/scene -out:build/test-scene
 ```
 
 ## 設定ファイル（M3a で実装）
@@ -201,6 +212,35 @@ M3b の対応内容：
 - **日本語 IME（`c_shim/ime_shim.c`）**: `zwp_text_input_manager_v3`／`zwp_text_input_v3`（`enable`・`disable`・周辺テキスト・カーソル矩形・`commit`／`done`）、`zwp_input_method_v2`（`activate`／`deactivate`／`done`、`grab_keyboard` によるキー委譲、サーバーが送った `done` 数と一致する serial の `commit` のみ適用）、`zwp_virtual_keyboard_v1`（IM 側で処理しないキーを仮想キーボード経由でアプリへ返す経路。サーバーのキーマップを共有）、`zwp_input_popup_surface_v2`（IME ポップアップサーフェスをカーソル矩形の下に配置して描画）。
 - `wl_buffer` の破棄リスナーを追加し、クライアントが破棄済みのバッファを `current_buffer` が指し続けてクラッシュしないように修正しています。
 
+### M5 の自動セルフテストと設定（2パス FBO・Overview・Grid・Layout_Edit）
+
+```bash
+./build/tessera --socket tessera-m5test --m5-test
+```
+
+`--m5-test` は `foot` を 4 枚起動して以下を自動検証し、すべて通ると `[self-test] PASS` を出力して終了します（検証用の PPM 画像を `/tmp/m5_1_effects.ppm`・`/tmp/m5_1b_blur.ppm`・`/tmp/m5_2_overview.ppm`・`/tmp/m5_3_grid.ppm`・`/tmp/m5_4_layout_edit.ppm`・`/tmp/m5_5_no_effects.ppm` に保存します）。
+
+- `[effects]` 有効時に 2 パス FBO 描画経路が使われること（ブラー有効・無効の両方）と、無効時に直接 1 パス描画へフォールバックすること
+- `Alt+V` → Overview 入場、カメラズームのバネ収束、逆変換 `screen_to_world_pt` の一致、`hjkl` での選択移動、`Enter` での確定とズーム 1 倍への復帰
+- `Alt+G` で Grid レイアウトに切り替わり、2×2 の格子配置が得られること
+- `Alt+L` で Layout_Edit モード（緑枠）に入り、`l` で分割幅が変化し、`Esc` で抜けられること
+
+設定例（`~/.config/tessera/config.toml`）:
+
+```toml
+[general]
+layout = "master_stack"   # "master_stack" | "bsp" | "monocle" | "grid"
+
+[effects]
+enabled = true            # false で 2 パス効果をすべて切り、直接描画のみにする
+corner_radius = 10        # 角丸半径 px (0..64)
+blur = false              # 窓コンテンツの簡易 9 タップブラー（既定 false）
+blur_strength = 4.0       # 0.5..16
+open_fade = true          # 新規窓のフェード＆スケール補間
+```
+
+注意: 現状の `blur` は窓コンテンツ自体をぼかす簡易シェーダーであり、背後の窓や壁紙をぼかす blur-behind ではありません。また Overview では窓をワークスペース領域に収まるよう縮小表示するため、文字は縮小分だけ小さく表示されます。
+
 ### TTY バックエンドでの実行（`--backend tty`、実機未検証）
 
 実機の TTY コンソール（`chvt` で切り替えた VT 上）から直接起動する場合：
@@ -236,6 +276,6 @@ WAYLAND_DISPLAY=tessera-0 quickshell -p /path/to/shell.qml
 | M3a | TOML 設定とライブリロード・layer-shell・コピペ（data-device / primary-selection）（完了） |
 | M3b | 日本語 IME（text-input-v3 / input-method-v2 / virtual-keyboard-v1、fcitx5＋mozc 検証済み）・サブサーフェス合成（現在ここ・完了） |
 | M4 | TTY 実機バックエンド（libseat + DRM + GBM + libinput）実装・`--backend tty`（現在ここ。実機 KMS 検証・dmabuf・公開用整備は残課題） |
-| M5 | 2パスシェーダー・空間カメラ・複数タイルルールの本実装 |
+| M5 | 2パスシェーダー・空間カメラ Overview・Grid・Layout_Edit の本実装（完了。効果の設定切替対応） |
 
 詳細は [`DESIGN.md`](./DESIGN.md) を参照してください。

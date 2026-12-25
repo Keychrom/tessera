@@ -26,6 +26,8 @@ Window_Record :: struct {
 Mode :: enum {
     Normal,
     Move_Resize,
+    Overview,
+    Layout_Edit,
 }
 
 Focus_Move :: enum {
@@ -95,6 +97,12 @@ Action_Kind :: enum {
     Resize_V_Shrink,
     Enter_Move_Mode,
     Exit_Move_Mode,
+    Toggle_Grid,
+    Enter_Layout_Mode,
+    Exit_Layout_Mode,
+    Toggle_Overview,
+    Overview_Select,
+    Overview_Cancel,
 }
 
 Key_Bind :: struct {
@@ -117,6 +125,8 @@ XKB_KEY_m          :: 0x006D
 XKB_KEY_q          :: 0x0071
 XKB_KEY_r          :: 0x0072
 XKB_KEY_b          :: 0x0062
+XKB_KEY_g          :: 0x0067
+XKB_KEY_v          :: 0x0076
 XKB_KEY_H_upper    :: 0x0048
 XKB_KEY_J_upper    :: 0x004A
 XKB_KEY_K_upper    :: 0x004B
@@ -144,6 +154,9 @@ resolve_mode_binding :: proc(keysym: u32, mode: Mode, mod_down: bool, shift_down
         case XKB_KEY_m, XKB_KEY_M_upper:           return .Toggle_Monocle
         case XKB_KEY_b, XKB_KEY_B_upper:           return .Toggle_BSP
         case XKB_KEY_r, XKB_KEY_R_upper:           return .Enter_Move_Mode
+        case XKB_KEY_g, XKB_KEY_G_upper:           return .Toggle_Grid
+        case XKB_KEY_l, XKB_KEY_L_upper:           return .Enter_Layout_Mode
+        case XKB_KEY_v, XKB_KEY_V_upper:           return .Toggle_Overview
         }
         return .None
 
@@ -170,10 +183,38 @@ resolve_mode_binding :: proc(keysym: u32, mode: Mode, mod_down: bool, shift_down
         case XKB_KEY_j, XKB_KEY_DOWN, XKB_KEY_J_upper:  return .Move_Focused_Down
         }
         return .None
+
+    case .Layout_Edit:
+        // Branch-ratio editing mode: hjkl/arrows adjust the nearest split along that axis.
+        if keysym == XKB_KEY_ESCAPE do return .Exit_Layout_Mode
+        if keysym == XKB_KEY_RETURN do return .Exit_Layout_Mode
+        if mod_down && (keysym == XKB_KEY_l || keysym == XKB_KEY_L_upper) do return .Exit_Layout_Mode
+        switch keysym {
+        case XKB_KEY_h, XKB_KEY_LEFT, XKB_KEY_H_upper:  return .Resize_H_Shrink
+        case XKB_KEY_l, XKB_KEY_RIGHT, XKB_KEY_L_upper: return .Resize_H_Grow
+        case XKB_KEY_k, XKB_KEY_UP, XKB_KEY_K_upper:    return .Resize_V_Grow
+        case XKB_KEY_j, XKB_KEY_DOWN, XKB_KEY_J_upper:  return .Resize_V_Shrink
+        }
+        return .None
+
+    case .Overview:
+        // Overview (camera overview): hjkl/arrows move the selection, Enter/click/Alt+V confirm, Esc cancels.
+        if keysym == XKB_KEY_ESCAPE do return .Overview_Cancel
+        if keysym == XKB_KEY_RETURN do return .Overview_Select
+        if mod_down && (keysym == XKB_KEY_v || keysym == XKB_KEY_V_upper) do return .Overview_Select
+        switch keysym {
+        case XKB_KEY_h, XKB_KEY_LEFT, XKB_KEY_H_upper:  return .Focus_Left
+        case XKB_KEY_l, XKB_KEY_RIGHT, XKB_KEY_L_upper: return .Focus_Right
+        case XKB_KEY_k, XKB_KEY_UP, XKB_KEY_K_upper:    return .Focus_Up
+        case XKB_KEY_j, XKB_KEY_DOWN, XKB_KEY_J_upper:  return .Focus_Down
+        }
+        return .None
     }
     return .None
 }
 
+XKB_KEY_G_upper :: 0x0047
+XKB_KEY_V_upper :: 0x0056
 XKB_KEY_B_upper :: 0x0042
 
 resolve_alt_binding :: proc(keysym: u32, mode: Mode) -> Action_Kind {

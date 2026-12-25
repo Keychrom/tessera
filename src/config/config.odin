@@ -9,7 +9,7 @@ import "core:strconv"
 
 Mod_Key :: enum { Alt, Super }
 
-Layout_Style :: enum { Master_Stack, BSP, Monocle }
+Layout_Style :: enum { Master_Stack, BSP, Monocle, Grid }
 
 Config :: struct {
     gap:             f32,
@@ -27,6 +27,12 @@ Config :: struct {
     spawn_command:   [128]u8,
     spawn_command_n: int,
     border_normal_r, border_normal_g, border_normal_b: f32,
+    // [effects] (M5): 2-pass FBO shader effects; all can be disabled to fall back to direct 1-pass blit.
+    fx_enabled:      bool,
+    corner_radius:   f32, // px, 0 = square corners
+    fx_blur:         bool, // background/window content blur (off by default: cost)
+    blur_strength:   f32, // px radius 0..16
+    open_fade:       bool, // scale/alpha spring on newly mapped windows
 }
 
 Parse_Error :: struct {
@@ -63,6 +69,11 @@ default_config :: proc() -> Config {
         border_normal_r = 0.35,
         border_normal_g = 0.70,
         border_normal_b = 1.0,
+        fx_enabled = true,
+        corner_radius = 10,
+        fx_blur = false,
+        blur_strength = 4.0,
+        open_fade = true,
     }
     set_cstr_buf(&c.spawn_command, &c.spawn_command_n, "foot")
     return c
@@ -201,6 +212,7 @@ parse_text :: proc(text: string, err: ^Parse_Error) -> (cfg: Config, ok: bool) {
             case "animation":   section = "animation"
             case "visual":      section = "visual"
             case "modifier":    section = "modifier"
+            case "effects":     section = "effects"
             case:
                 err^ = Parse_Error{line = line_no, message = fmt.tprintf("unknown section [%s]", name)}
                 return cfg, false
@@ -251,8 +263,9 @@ parse_text :: proc(text: string, err: ^Parse_Error) -> (cfg: Config, ok: bool) {
                 case "master_stack": cfg.layout_style = .Master_Stack
                 case "bsp":          cfg.layout_style = .BSP
                 case "monocle":      cfg.layout_style = .Monocle
+                case "grid":         cfg.layout_style = .Grid
                 case:
-                    err^ = Parse_Error{line = line_no, message = fmt.tprintf("layout must be 'master_stack', 'bsp' or 'monocle', got '%s'", s)}
+                    err^ = Parse_Error{line = line_no, message = fmt.tprintf("layout must be 'master_stack', 'bsp', 'monocle' or 'grid', got '%s'", s)}
                     return cfg, false
                 }
             }
@@ -316,6 +329,38 @@ parse_text :: proc(text: string, err: ^Parse_Error) -> (cfg: Config, ok: bool) {
                     return cfg, false
                 }
                 cfg.border_normal_r, cfg.border_normal_g, cfg.border_normal_b = r, g, b
+            }
+
+        case "effects":
+            switch key {
+            case "enabled":
+                b, e := parse_bool_val(val, line_no, "enabled")
+                if e.line != 0 { err^ = e; return cfg, false }
+                cfg.fx_enabled = b
+            case "corner_radius":
+                v, e := parse_float_val(val, line_no, key)
+                if e.line != 0 { err^ = e; return cfg, false }
+                if v < 0 || v > 64 {
+                    err^ = Parse_Error{line = line_no, message = "corner_radius must be between 0 and 64"}
+                    return cfg, false
+                }
+                cfg.corner_radius = v
+            case "blur":
+                b, e := parse_bool_val(val, line_no, "blur")
+                if e.line != 0 { err^ = e; return cfg, false }
+                cfg.fx_blur = b
+            case "blur_strength":
+                v, e := parse_float_val(val, line_no, key)
+                if e.line != 0 { err^ = e; return cfg, false }
+                if v < 0.5 || v > 16 {
+                    err^ = Parse_Error{line = line_no, message = "blur_strength must be between 0.5 and 16"}
+                    return cfg, false
+                }
+                cfg.blur_strength = v
+            case "open_fade":
+                b, e := parse_bool_val(val, line_no, "open_fade")
+                if e.line != 0 { err^ = e; return cfg, false }
+                cfg.open_fade = b
             }
 
         case "modifier":

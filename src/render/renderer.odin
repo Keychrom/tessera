@@ -22,6 +22,17 @@ Renderer :: struct {
     u_premul:    i32,
     // Per-surface texture pool so multiple windows can draw distinct pixels
     surface_tex: map[u64]u32,
+    // 2-pass FBO pipeline (M5): per-surface offscreen color target + composite program
+    offscreen:   map[u64]Offscreen_Target,
+    fx_program:  u32,
+    fx_u_screen: i32,
+    fx_u_rect:   i32,
+    fx_u_uv:     i32,
+    fx_u_alpha:  i32,
+    fx_u_radius: i32,
+    fx_u_blur:   i32,
+    fx_u_srcpx:  i32,
+    active_fbo_key: u64,
 }
 
 VERTEX_SHADER_SRC :: string(`#version 300 es
@@ -62,6 +73,65 @@ void main() {
         c.a = 1.0;
     }
     out_color = vec4(c.rgb * u_alpha, c.a * u_alpha);
+}
+`)
+
+
+FX_VERTEX_SHADER_SRC :: string(`#version 300 es
+precision highp float;
+uniform vec2 u_screen;
+uniform vec4 u_rect;
+uniform vec4 u_uv;
+out vec2 v_uv;
+out vec2 v_local_px;
+void main() {
+    vec2 pos = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+    // FBO color attachment row 0 is at v=0 in GL; offscreen pass draws top at v=0,
+    // so when compositing onto screen top (pos.y=0) sample v=0 directly (flip via uniform/uv below).
+    v_uv = vec2(mix(u_uv.x, u_uv.z, pos.x), mix(u_uv.y, u_uv.w, 1.0 - pos.y));
+    v_local_px = pos * u_rect.zw;
+    vec2 pixel = u_rect.xy + pos * u_rect.zw;
+    vec2 ndc = vec2(pixel.x / u_screen.x * 2.0 - 1.0, 1.0 - pixel.y / u_screen.y * 2.0);
+    gl_Position = vec4(ndc, 0.0, 1.0);
+}
+`)
+
+FX_FRAGMENT_SHADER_SRC :: string(`#version 300 es
+precision mediump float;
+in vec2 v_uv;
+in vec2 v_local_px;
+uniform sampler2D u_tex;
+uniform float u_alpha;
+uniform float u_radius;
+uniform float u_blur;
+uniform vec2 u_srcpx;
+out vec4 out_color;
+void main() {
+    vec2 half_size = u_srcpx * 0.5;
+    float r = min(u_radius, min(half_size.x, half_size.y));
+    // Signed distance from rounded rectangle boundary (local pixel coordinates, centered)
+    vec2 p = v_local_px - u_srcpx * 0.5;
+    vec2 q = abs(p) - half_size + vec2(r);
+    float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    float mask = 1.0 - smoothstep(-0.75, 0.75, dist);
+    if (mask <= 0.001) { out_color = vec4(0.0); return; }
+
+    vec4 acc;
+    if (u_blur > 0.05) {
+        vec2 step_uv = vec2(u_blur, u_blur) / u_srcpx;
+        acc = texture(u_tex, v_uv) * 0.24;
+        acc += texture(u_tex, v_uv + vec2(step_uv.x, 0.0)) * 0.12;
+        acc += texture(u_tex, v_uv - vec2(step_uv.x, 0.0)) * 0.12;
+        acc += texture(u_tex, v_uv + vec2(0.0, step_uv.y)) * 0.12;
+        acc += texture(u_tex, v_uv - vec2(0.0, step_uv.y)) * 0.12;
+        acc += texture(u_tex, v_uv + step_uv) * 0.07;
+        acc += texture(u_tex, v_uv - step_uv) * 0.07;
+        acc += texture(u_tex, v_uv + vec2(step_uv.x, -step_uv.y)) * 0.07;
+        acc += texture(u_tex, v_uv - vec2(step_uv.x, -step_uv.y)) * 0.07;
+    } else {
+        acc = texture(u_tex, v_uv);
+    }
+    out_color = acc * (u_alpha * mask);
 }
 `)
 
@@ -137,6 +207,36 @@ init :: proc() -> (r: ^Renderer, ok: bool) {
     gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, i32(gl.CLAMP_TO_EDGE))
     gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, i32(gl.CLAMP_TO_EDGE))
 
+    // 2-pass composite program (rounded corners + optional blur)
+    fvs, ok_fvs := compile_shader(gl.VERTEX_SHADER, FX_VERTEX_SHADER_SRC)
+    ffs, ok_ffs := compile_shader(gl.FRAGMENT_SHADER, FX_FRAGMENT_SHADER_SRC)
+    if !ok_fvs || !ok_ffs {
+        deinit(r)
+        return nil, false
+    }
+    fx_prog := gl.CreateProgram()
+    gl.AttachShader(fx_prog, fvs)
+    gl.AttachShader(fx_prog, ffs)
+    gl.LinkProgram(fx_prog)
+    gl.DeleteShader(fvs)
+    gl.DeleteShader(ffs)
+    gl.GetProgramiv(fx_prog, gl.LINK_STATUS, &status)
+    if status == 0 {
+        deinit(r)
+        return nil, false
+    }
+    r.fx_program = fx_prog
+    gl.UseProgram(fx_prog)
+    gl.Uniform1i(gl.GetUniformLocation(fx_prog, "u_tex"), 0)
+    r.fx_u_screen = gl.GetUniformLocation(fx_prog, "u_screen")
+    r.fx_u_rect   = gl.GetUniformLocation(fx_prog, "u_rect")
+    r.fx_u_uv     = gl.GetUniformLocation(fx_prog, "u_uv")
+    r.fx_u_alpha  = gl.GetUniformLocation(fx_prog, "u_alpha")
+    r.fx_u_radius = gl.GetUniformLocation(fx_prog, "u_radius")
+    r.fx_u_blur   = gl.GetUniformLocation(fx_prog, "u_blur")
+    r.fx_u_srcpx  = gl.GetUniformLocation(fx_prog, "u_srcpx")
+    r.offscreen = make(map[u64]Offscreen_Target)
+
     gl.Enable(gl.BLEND)
     gl.BlendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
     gl.Disable(gl.DEPTH_TEST)
@@ -145,6 +245,13 @@ init :: proc() -> (r: ^Renderer, ok: bool) {
 
 deinit :: proc(r: ^Renderer) {
     if r == nil do return
+    for _, t in r.offscreen {
+        tt := t
+        if tt.fbo != 0 do gl.DeleteFramebuffers(1, &tt.fbo)
+        if tt.tex != 0 do gl.DeleteTextures(1, &tt.tex)
+    }
+    if r.offscreen != nil do delete(r.offscreen)
+    if r.fx_program != 0 do gl.DeleteProgram(r.fx_program)
     for _, t in r.surface_tex {
         tt := t
         gl.DeleteTextures(1, &tt)
@@ -212,9 +319,97 @@ upload_surface_texture :: proc(r: ^Renderer, surface_id: u64, pixels: [^]u32, w,
 
 remove_surface_texture :: proc(r: ^Renderer, surface_id: u64) {
     if r == nil do return
+    if r.offscreen != nil {
+        if _, ok := r.offscreen[surface_id]; ok {
+            t := r.offscreen[surface_id]
+            if t.fbo != 0 do gl.DeleteFramebuffers(1, &t.fbo)
+            if t.tex != 0 do gl.DeleteTextures(1, &t.tex)
+            delete_key(&r.offscreen, surface_id)
+        }
+    }
     if tid, ok := r.surface_tex[surface_id]; ok {
         t := tid
         gl.DeleteTextures(1, &t)
         delete_key(&r.surface_tex, surface_id)
     }
+}
+
+Offscreen_Target :: struct {
+    fbo: u32,
+    tex: u32,
+    w, h: i32,
+}
+
+// Ensure an FBO of (w, h) exists for key. Returns texture id (0 on failure).
+ensure_offscreen :: proc(r: ^Renderer, key: u64, w, h: i32) -> u32 {
+    if r == nil || w < 1 || h < 1 do return 0
+    t := r.offscreen[key]
+    need_alloc := (t.tex == 0 || t.w != w || t.h != h)
+    if t.tex == 0 {
+        gl.GenTextures(1, &t.tex)
+        gl.BindTexture(gl.TEXTURE_2D, t.tex)
+        gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, i32(gl.LINEAR))
+        gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, i32(gl.LINEAR))
+        gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, i32(gl.CLAMP_TO_EDGE))
+        gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, i32(gl.CLAMP_TO_EDGE))
+    } else {
+        gl.BindTexture(gl.TEXTURE_2D, t.tex)
+    }
+    t.w, t.h = w, h
+    if need_alloc {
+        gl.TexImage2D(gl.TEXTURE_2D, 0, i32(gl.RGBA), w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, nil)
+    }
+    if t.fbo == 0 {
+        gl.GenFramebuffers(1, &t.fbo)
+    }
+    gl.BindFramebuffer(gl.FRAMEBUFFER, t.fbo)
+    gl.FramebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t.tex, 0)
+    ok := (gl.CheckFramebufferStatus(gl.FRAMEBUFFER) == gl.FRAMEBUFFER_COMPLETE)
+    gl.BindFramebuffer(gl.FRAMEBUFFER, 0)
+    r.offscreen[key] = t
+    if !ok do return 0
+    return t.tex
+}
+
+// begin_surface_offscreen binds the FBO for local drawing with draw_rect_tex(..., out_w=w, out_h=h).
+begin_surface_offscreen :: proc(r: ^Renderer, key: u64, w, h: i32) -> bool {
+    if ensure_offscreen(r, key, w, h) == 0 do return false
+    t := r.offscreen[key]
+    r.active_fbo_key = key
+    gl.BindFramebuffer(gl.FRAMEBUFFER, t.fbo)
+    gl.Viewport(0, 0, w, h)
+    gl.ClearColor(0, 0, 0, 0)
+    gl.Clear(gl.COLOR_BUFFER_BIT)
+    return true
+}
+
+end_surface_offscreen :: proc(r: ^Renderer, screen_w, screen_h: i32) {
+    if r == nil do return
+    gl.BindFramebuffer(gl.FRAMEBUFFER, 0)
+    r.active_fbo_key = 0
+    gl.Viewport(0, 0, screen_w, screen_h)
+}
+
+// Blit a previously rendered offscreen target to screen with rounded corners / optional blur.
+// FBO contents have top-left at GL y=0 -> texture v=0 is the bottom of the FBO image when read
+// through OpenGL, because drawing into an FBO writes GL bottom at y=0. So we flip UV vertically.
+blit_surface_fbo :: proc(r: ^Renderer, screen_w, screen_h: i32, key: u64,
+                         x, y, w, h, alpha, corner_radius, blur_px, src_tex_w, src_tex_h: f32) {
+    t, ok := r.offscreen[key]
+    if !ok || t.tex == 0 do return
+    _, _ = src_tex_w, src_tex_h
+    gl.UseProgram(r.fx_program)
+    gl.BindVertexArray(r.vao)
+    gl.ActiveTexture(gl.TEXTURE0)
+    gl.BindTexture(gl.TEXTURE_2D, t.tex)
+    gl.Uniform2f(r.fx_u_screen, f32(screen_w), f32(screen_h))
+    gl.Uniform4f(r.fx_u_rect, x, y, w, h)
+    gl.Uniform4f(r.fx_u_uv, 0, 0, 1, 1)
+    gl.Uniform1f(r.fx_u_alpha, alpha)
+    gl.Uniform1f(r.fx_u_radius, corner_radius)
+    gl.Uniform1f(r.fx_u_blur, blur_px)
+    // Pass on-screen destination size in pixels for the rounded-corner SDF so corners stay circular
+    // in screen space regardless of window scale.
+    gl.Uniform2f(r.fx_u_srcpx, w, h)
+    gl.DrawArrays(gl.TRIANGLE_STRIP, 0, 4)
 }

@@ -6,7 +6,7 @@
 # 隙間 (0..128) とマスター領域の幅比率 (0.15..0.85)
 gap = 8
 master_ratio = 0.58
-layout = "master_stack"   # "master_stack" | "bsp" | "monocle"
+layout = "master_stack"   # "master_stack" | "bsp" | "monocle" | "grid"
 
 [animation]
 enabled = true
@@ -19,6 +19,14 @@ size_damping = 28.0
 [visual]
 border_width = 2          # 1..16
 focus_border_color = "#59b3ff"  # "#rrggbb"
+
+[effects]
+# M5: 2パス FBO シェーダー効果。enabled=false にすると従来の直接 1 パス描画のみになる
+enabled = true
+corner_radius = 10        # 角丸半径 px (0..64、0 で直角)
+blur = false              # 窓コンテンツへの簡易ブラーをかけるか（負荷軽減のため既定 false）
+blur_strength = 4.0       # ブラー強さ (0.5..16)
+open_fade = true          # 新規マップ窓のフェードイン・スケール補間
 
 [modifier]
 # コンポジターの修飾キー: "Alt" または "Super"

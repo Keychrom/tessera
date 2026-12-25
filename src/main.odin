@@ -6,12 +6,14 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:strconv"
+import "core:math"
 import gl "vendor:OpenGL"
 import "shim"
 import "wm"
 import "anim"
 import "render"
 import "config"
+import "scene"
 
 Window_Item :: struct {
     id:           u64,
@@ -51,6 +53,8 @@ Window_Item :: struct {
     spring_w:     anim.Spring,
     spring_h:     anim.Spring,
     spring_init:  bool,
+    open_spring:  anim.Spring,
+    open_init:    bool,
     last_cfg_w:   i32,
     last_cfg_h:   i32,
 }
@@ -100,6 +104,22 @@ App :: struct {
     m3b_ime_popup_drawn: bool,
     m3b_fcitx_pid:   c.int,
     ctrl_down:      bool,
+    // M5: spatial camera (world -> screen) and Overview mode state
+    cam:            scene.Camera,
+    cam_target_cx:  f32,
+    cam_target_cy:  f32,
+    cam_target_z:   f32,
+    cam_sx:         anim.Spring,
+    cam_sy:         anim.Spring,
+    cam_sz:         anim.Spring,
+    cam_init:       bool,
+    overview_saved_mode: wm.Mode,
+    overview_saved_focus: u64,
+    overview_hover_pending: bool,
+    m5_test:        bool,
+    m5_popup_focus_paused: bool,
+    fx_draws_last_frame: int,
+    direct_draws_last_frame: int,
 }
 
 app: App
@@ -177,16 +197,20 @@ compute_tiled_rects :: proc(out_ids: []u64, out_rects: []wm.Rect) -> int {
     if app.layout_kind == .BSP {
         return wm.tree_compute_bsp(&app.tree, area, out_ids, out_rects)
     }
-    if app.layout_kind == .Monocle {
-        // Deterministic order from mapped list for monocle cycling
+    if app.layout_kind == .Monocle || app.layout_kind == .Grid {
+        // Deterministic order from mapped list for monocle cycling and Grid rows
         n := 0
         for i in 0..<app.win_count {
             if n >= len(out_ids) || n >= len(out_rects) do break
             if wm.window_mapped(app.windows[i].record) {
                 out_ids[n] = app.windows[i].id
-                out_rects[n] = area.rect
                 n += 1
             }
+        }
+        if app.layout_kind == .Grid {
+            wm.compute_layout(out_ids[:n], area, .Grid, out_rects[:n])
+        } else {
+            for i in 0..<n do out_rects[i] = area.rect
         }
         return n
     }
@@ -215,6 +239,11 @@ set_spring_targets_for_all :: proc() {
             w.spring_h = anim.make_spring(rects[i].h, app.cfg.size_stiffness, app.cfg.size_damping)
             w.spring_init = true
         }
+        if !w.open_init {
+            w.open_spring = anim.make_spring(0.0, 260.0, 24.0)
+            w.open_spring.target = 1.0
+            w.open_init = true
+        }
 
         // Clients (e.g. foot) round buffer sizes to font-cell metrics, so comparing against
         // committed buffer size would loop forever. Only send configure when the tile target changes.
@@ -239,9 +268,13 @@ apply_layout :: proc() {
         focus_window(ids[0])
     }
     set_spring_targets_for_all()
+    update_camera_target()
+    request_redraw()
 }
 
 step_springs :: proc(elapsed_s: f32) -> bool {
+    app.cam.out_w = f32(app.out_w)
+    app.cam.out_h = f32(app.out_h)
     if !app.cfg.anim_enabled {
         for i in 0..<app.win_count {
             w := &app.windows[i]
@@ -250,11 +283,51 @@ step_springs :: proc(elapsed_s: f32) -> bool {
             w.spring_y.x = w.spring_y.target
             w.spring_w.x = w.spring_w.target
             w.spring_h.x = w.spring_h.target
+            if w.open_init do w.open_spring.x = 1
         }
+        app.cam.cx = app.cam_target_cx
+        app.cam.cy = app.cam_target_cy
+        app.cam.zoom = app.cam_target_z
+        app.cam_sx.x, app.cam_sy.x, app.cam_sz.x = app.cam_target_cx, app.cam_target_cy, app.cam_target_z
         app.springs_dirty = false
         return false
     }
     any_active := false
+    // Camera springs (position + zoom share spring physics)
+    cam_active := false
+    if app.cam_target_z <= 0.01 do app.cam_target_z = 1.0
+    if app.cam_target_cx == 0 && app.cam_target_cy == 0 {
+        app.cam_target_cx = f32(app.out_w) * 0.5
+        app.cam_target_cy = f32(app.out_h) * 0.5
+    }
+    if !app.cam_init {
+        app.cam_sx = anim.make_spring(app.cam_target_cx, app.cfg.pos_stiffness, app.cfg.pos_damping)
+        app.cam_sy = anim.make_spring(app.cam_target_cy, app.cfg.pos_stiffness, app.cfg.pos_damping)
+        app.cam_sz = anim.make_spring(app.cam_target_z, app.cfg.pos_stiffness * 2.5, app.cfg.pos_damping * 1.4)
+        app.cam_init = true
+        app.cam.cx, app.cam.cy, app.cam.zoom = app.cam_sx.x, app.cam_sy.x, app.cam_sz.x
+    } else {
+        app.cam_sx.target = app.cam_target_cx
+        app.cam_sy.target = app.cam_target_cy
+        app.cam_sz.target = app.cam_target_z
+        app.cam_sx.stiffness = app.cfg.pos_stiffness
+        app.cam_sx.damping = app.cfg.pos_damping
+        app.cam_sy.stiffness = app.cfg.pos_stiffness
+        app.cam_sy.damping = app.cfg.pos_damping
+        app.cam_sz.stiffness = app.cfg.pos_stiffness * 2.5
+        app.cam_sz.damping = app.cfg.pos_damping * 1.4
+        if !app.cfg.anim_enabled {
+            app.cam_sx.x, app.cam_sy.x, app.cam_sz.x = app.cam_target_cx, app.cam_target_cy, app.cam_target_z
+        } else {
+            anim.advance(&app.cam_sx, elapsed_s)
+            anim.advance(&app.cam_sy, elapsed_s)
+            anim.advance(&app.cam_sz, elapsed_s)
+        }
+        app.cam.cx, app.cam.cy, app.cam.zoom = app.cam_sx.x, app.cam_sy.x, app.cam_sz.x
+        if math.abs(app.cam_sx.x - app.cam_sx.target) > 0.05 || math.abs(app.cam_sy.x - app.cam_sy.target) > 0.05 || math.abs(app.cam_sz.x - app.cam_sz.target) > 0.0005 {
+            cam_active = true
+        }
+    }
     for i in 0..<app.win_count {
         w := &app.windows[i]
         if !w.spring_init do continue
@@ -276,8 +349,20 @@ step_springs :: proc(elapsed_s: f32) -> bool {
             any_active = true
         }
     }
-    app.springs_dirty = any_active
-    return any_active
+    for i in 0..<app.win_count {
+        w := &app.windows[i]
+        if !w.open_init || !w.record.mapped do continue
+        if !app.cfg.anim_enabled || !app.cfg.fx_enabled || !app.cfg.open_fade {
+            w.open_spring.x = 1
+            w.open_spring.target = 1
+            continue
+        }
+        w.open_spring.target = 1
+        anim.advance(&w.open_spring, elapsed_s)
+        if w.open_spring.x < 0.995 do any_active = true
+    }
+    app.springs_dirty = any_active || cam_active
+    return app.springs_dirty
 }
 
 // --- Surface hooks ---
@@ -668,6 +753,7 @@ layout_kind_from_cfg :: proc(style: config.Layout_Style) -> wm.Layout_Kind {
     switch style {
     case .BSP:      return .BSP
     case .Monocle:  return .Monocle
+    case .Grid:     return .Grid
     case .Master_Stack: return .Master_Stack
     }
     return .Master_Stack
@@ -677,6 +763,7 @@ cfg_style_from_kind :: proc(kind: wm.Layout_Kind) -> config.Layout_Style {
     switch kind {
     case .BSP:          return .BSP
     case .Monocle:      return .Monocle
+    case .Grid:         return .Grid
     case .Master_Stack: return .Master_Stack
     }
     return .Master_Stack
@@ -808,8 +895,11 @@ nested_on_key :: proc "c" (user: rawptr, key: u32, state: u32, time_ms: u32, key
         return
     }
 
-    // In Move_Resize mode swallow plain unbound keys (except Mod chords) so typing doesn't leak
-    if app.mode == .Move_Resize && !mod_down {
+    // In modal modes swallow unbound keys so typing doesn't leak to clients
+    if (app.mode == .Move_Resize || app.mode == .Layout_Edit || app.mode == .Overview) && !mod_down {
+        if is_press && action != .None {
+            handle_wm_action(action)
+        }
         return
     }
 
@@ -817,9 +907,89 @@ nested_on_key :: proc "c" (user: rawptr, key: u32, state: u32, time_ms: u32, key
     shim.ts_keyboard_send_key(app.server, key, state, time_ms)
 }
 
+enter_overview :: proc() {
+    app.overview_saved_focus = app.focused_id
+    app.mode = .Overview
+    update_camera_target()
+    fmt.println("[tessera] mode: Overview (hjkl/arrows: select, Enter/click/Alt+V: focus, Esc: cancel)")
+    request_redraw()
+}
+
+exit_overview :: proc(commit: bool) {
+    app.mode = .Normal
+    update_camera_target()
+    if commit {
+        if app.focused_id != 0 do focus_window(app.focused_id)
+    } else {
+        target := app.overview_saved_focus
+        if target != 0 do focus_window(target)
+        app.focused_id = target
+    }
+    if !app.m5_popup_focus_paused && app.mode == .Normal && app.focused_id != 0 {
+        shim.ts_keyboard_set_focus(app.server, app.focused_id)
+    }
+    fmt.printf("[tessera] mode: Normal (overview commit=%v focus=%d)\n", commit, app.focused_id)
+    request_redraw()
+}
+
 handle_wm_action :: proc(action: wm.Action_Kind) {
     area := layout_usable_area()
+    // In Overview mode, directional focus changes the selection highlight rather than committing focus immediately.
+    if app.mode == .Overview {
+        #partial switch action {
+        case .Focus_Next, .Focus_Prev:
+            focus_step(action == .Focus_Next ? .Next : .Prev)
+            return
+        case .Focus_Left, .Focus_Right, .Focus_Up, .Focus_Down:
+            ids: [64]u64
+            rects: [64]wm.Rect
+            n := compute_tiled_rects(ids[:], rects[:])
+            dir: wm.Focus_Move = .Next
+            #partial switch action {
+            case .Focus_Left:  dir = .Left
+            case .Focus_Right: dir = .Right
+            case .Focus_Up:    dir = .Up
+            case .Focus_Down:  dir = .Down
+            }
+            nid := wm.focus_in_direction(ids[:n], rects[:n], app.focused_id, dir)
+            if nid != 0 {
+                app.focused_id = nid
+                for i in 0..<app.win_count do app.windows[i].record.focused = (app.windows[i].id == nid)
+            }
+            request_redraw()
+            return
+        case .Overview_Select:
+            exit_overview(true)
+            return
+        case .Overview_Cancel:
+            exit_overview(false)
+            return
+        case .Toggle_Overview:
+            exit_overview(true)
+            return
+        case:
+            return
+        }
+    }
+
     switch action {
+    case .Toggle_Overview:
+        enter_overview()
+    case .Toggle_Grid:
+        app.layout_kind = app.layout_kind == .Grid ? .Master_Stack : .Grid
+        app.cfg.layout_style = cfg_style_from_kind(app.layout_kind)
+        apply_layout()
+        fmt.printf("[tessera] layout switched to %v\n", app.layout_kind)
+    case .Overview_Select, .Overview_Cancel:
+        app.mode = .Normal
+    case .Enter_Layout_Mode:
+        app.mode = .Layout_Edit
+        fmt.println("[tessera] mode: Layout_Edit (hjkl/arrows: adjust split ratio, Esc/Enter/Alt+L: exit)")
+        request_redraw()
+    case .Exit_Layout_Mode:
+        app.mode = .Normal
+        fmt.println("[tessera] mode: Normal")
+        request_redraw()
     case .Spawn_Terminal:
         spawn_terminal()
     case .Close_Focused:
@@ -935,6 +1105,95 @@ nested_on_mods :: proc "c" (user: rawptr, depressed: u32, latched: u32, locked: 
 }
 
 // Compute on-screen rectangle for any window (logical target position, non-spring)
+
+// Compute logical world rectangle for tiled windows (targets of springs, used by Overview fitting)
+logical_world_rect :: proc(id: u64) -> wm.Rect {
+    ids: [64]u64
+    rects: [64]wm.Rect
+    n := compute_tiled_rects(ids[:], rects[:])
+    for i in 0..<n {
+        if ids[i] == id do return rects[i]
+    }
+    return wm.Rect{0, 0, 0, 0}
+}
+
+// Apply spatial camera to a window's current visual rect (world -> screen)
+visual_screen_rect :: proc(w: ^Window_Item) -> wm.Rect {
+    if w == nil do return wm.Rect{}
+    r := window_screen_rect(w)
+    if w.is_layer do return r // panels/bars stay fixed to screen corners (not zoomed in Overview)
+    sx, sy, sw, sh := scene.world_to_screen_rect(app.cam, r.x, r.y, r.w, r.h)
+    return wm.Rect{sx, sy, sw, sh}
+}
+
+// Hit test in world space: converts screen pointer through inverse camera transform.
+ptr_hit_test_cam :: proc(x, y: i32) -> u64 {
+    wx, wy := scene.screen_to_world_pt(app.cam, f32(x), f32(y))
+    if app.mode == .Overview {
+        // Overview: pick a tiled window whose current screen rect contains pointer (windows are shrunk on screen)
+        best: u64 = 0
+        for k in 0..<app.win_count {
+            w := &app.windows[k]
+            if !wm.window_mapped(w.record) || w.is_popup || !w.tex_uploaded do continue
+            rc := visual_screen_rect(w)
+            if f32(x) >= rc.x && f32(x) <= rc.x + rc.w && f32(y) >= rc.y && f32(y) <= rc.y + rc.h {
+                best = w.id // last matching (top-most draw order)
+            }
+        }
+        return best
+    }
+    _ = wx; _ = wy
+    return ptr_hit_test(x, y)
+}
+
+// Recompute camera target: overview fits all mapped windows in the usable area, otherwise normal 1x view.
+update_camera_target :: proc() {
+    area := usable_screen_rect()
+    if app.mode == .Overview {
+        min_x, min_y, max_x, max_y: f32
+        have := false
+        for i in 0..<app.win_count {
+            w := &app.windows[i]
+            if !wm.window_mapped(w.record) || w.is_popup do continue
+            r := wm.Rect{w.spring_x.target, w.spring_y.target, w.spring_w.target, w.spring_h.target}
+            if !have {
+                min_x, min_y, max_x, max_y = r.x, r.y, r.x + r.w, r.y + r.h
+                have = true
+            } else {
+                min_x = min(min_x, r.x)
+                min_y = min(min_y, r.y)
+                max_x = max(max_x, r.x + r.w)
+                max_y = max(max_y, r.y + r.h)
+            }
+        }
+        if have {
+            cx, cy, z := scene.fit_viewport_camera(f32(app.out_w), f32(app.out_h), area.x, area.y, area.w, area.h,
+                                          min_x, min_y, max_x, max_y, 96)
+            app.cam_target_cx, app.cam_target_cy, app.cam_target_z = cx, cy, min(z, 0.80)
+        }
+    } else {
+        // Normal / Move_Resize / Layout_Edit: identity mapping (screen == world)
+        app.cam_target_cx = f32(app.out_w) * 0.5
+        app.cam_target_cy = f32(app.out_h) * 0.5
+        app.cam_target_z = 1.0
+    }
+}
+
+// Color of the compositor accent / focus border for the current mode.
+mode_accent_color :: proc() -> (r, g, b: f32) {
+    switch app.mode {
+    case .Move_Resize:
+        return 1.0, 0.62, 0.15 // amber
+    case .Overview:
+        return 0.74, 0.48, 1.0 // violet
+    case .Layout_Edit:
+        return 0.35, 0.88, 0.48 // green
+    case .Normal:
+        return app.cfg.border_normal_r, app.cfg.border_normal_g, app.cfg.border_normal_b
+    }
+    return app.cfg.border_normal_r, app.cfg.border_normal_g, app.cfg.border_normal_b
+}
+
 window_screen_rect :: proc(w: ^Window_Item) -> wm.Rect {
     if w.is_layer {
         update_layer_rect_only(w)
@@ -1001,7 +1260,7 @@ surface_visible_on_screen :: proc(w: ^Window_Item) -> bool {
 
 draw_surface_texture :: proc(w: ^Window_Item) {
     if w == nil || !w.tex_uploaded || w.tex_id == 0 do return
-    rc := window_screen_rect(w)
+    rc := visual_screen_rect(w)
     if rc.w < 1 || rc.h < 1 do return
     render.draw_rect_tex(app.renderer, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, 0.0, 1.0, 1.0, w.tex_id)
 }
@@ -1036,57 +1295,97 @@ draw_subsurfaces_for :: proc(root_id: u64) {
     }
 }
 
-ptr_hit_test :: proc(x, y: i32) -> u64 {
-    // 0) Subsurfaces above their parent (top-most in list order)
+// Draw all subsurface descendants of root_id inside a rect representing root's content
+// (dx, dy, dw, dh in current target coordinate space, and out_w/out_h is the render target size).
+// Root-local surface coordinates (sub_x, sub_y) map by scale dw/root_tex_w so that subsurfaces
+// stay attached to the window texture during resize springs, open-fade scale, and Overview zoom.
+draw_subsurfaces_mapped :: proc(root: ^Window_Item, dx, dy, dw, dh: f32, out_w, out_h: i32) {
+    if root == nil do return
+    base_w := f32(root.tex_w)
+    if base_w < 1 do base_w = f32(root.record.width)
+    if base_w < 1 do base_w = 1
+    sx_scale := dw / base_w
+    sy_scale := base_w > 0 ? (dh / max(f32(root.tex_h), 1)) : sx_scale
+
+    ids: [256]u64
+    n := int(shim.ts_subsurface_collect_order(app.server, &ids[0], c.int(len(ids))))
+    for pass in 0..<8 {
+        for i in 0..<n {
+            id := ids[i]
+            sub := find_item(id)
+            if sub == nil || !sub.is_subsurface || !sub.record.has_buffer || !sub.tex_uploaded || sub.tex_id == 0 do continue
+            // Compute position relative to root_id by walking ancestor chain
+            ox, oy: f32 = f32(sub.sub_x), f32(sub.sub_y)
+            cur := sub.sub_parent_id
+            ok_root := false
+            for _ in 0..<32 {
+                if cur == root.id { ok_root = true; break }
+                if cur == 0 do break
+                pw := find_item(cur)
+                if pw == nil do break
+                ox += f32(pw.sub_x)
+                oy += f32(pw.sub_y)
+                cur = pw.sub_parent_id
+            }
+            if !ok_root do continue
+            // Skip subsurfaces completely outside root bounds (libdecor outer shadow / borders)
+            sw := f32(sub.tex_w) * sx_scale
+            sh := f32(sub.tex_h) * sy_scale
+            lx := dx + ox * sx_scale
+            ly := dy + oy * sy_scale
+            if lx + sw <= dx || lx >= dx + dw || ly + sh <= dy || ly >= dy + dh do continue
+            // Skip overlapping full-size content subsurfaces only when they match root size? Keep them: z-order handled by collection order.
+            render.draw_rect_tex(app.renderer, out_w, out_h, lx, ly, sw, sh, 1.0, false, 0, 0, 0, 1, !sub.is_xrgb, 0.0, 0.0, 1.0, 1.0, sub.tex_id)
+        }
+    }
+}
+
+ptr_hit_test :: proc(sx_in, sy_in: i32) -> u64 {
+    // Camera-aware pointer: convert screen pointer to world space (inverse transform)
+    wx_c, wy_c := scene.screen_to_world_pt(app.cam, f32(sx_in), f32(sy_in))
+    wx := i32(wx_c + 0.5)
+    wy := i32(wy_c + 0.5)
+    // 0) Subsurfaces above their parent
     for i := app.win_count - 1; i >= 0; i -= 1 {
         w := &app.windows[i]
         if !w.is_subsurface || !surface_visible_on_screen(w) do continue
         r := window_screen_rect(w)
-        if f32(x) >= r.x && f32(x) <= r.x + r.w && f32(y) >= r.y && f32(y) <= r.y + r.h {
+        if f32(wx) >= r.x && f32(wx) <= r.x + r.w && f32(wy) >= r.y && f32(wy) <= r.y + r.h {
             return w.id
         }
     }
-    // 1) Popups on top (last matching wins)
+    // 1) Popups on top
     for i := app.win_count - 1; i >= 0; i -= 1 {
         w := &app.windows[i]
         if !w.is_popup || w.record.state != .Popup || !w.record.has_buffer do continue
         r := window_screen_rect(w)
-        if f32(x) >= r.x && f32(x) <= r.x + r.w && f32(y) >= r.y && f32(y) <= r.y + r.h {
+        if f32(wx) >= r.x && f32(wx) <= r.x + r.w && f32(wy) >= r.y && f32(wy) <= r.y + r.h {
             return w.id
         }
     }
-    // 2) Top/overlay layer surfaces above tiled windows
+    // 2) Top/overlay layer surfaces above tiled windows (screen-fixed)
     best_top_layer: u64 = 0
     for i in 0..<app.win_count {
         w := &app.windows[i]
         if !w.is_layer || w.record.state != .Layer || !w.record.has_buffer || w.layer_kind < wm.LAYER_TOP do continue
         r := window_screen_rect(w)
-        if f32(x) >= r.x && f32(x) <= r.x + r.w && f32(y) >= r.y && f32(y) <= r.y + r.h {
+        if f32(sx_in) >= r.x && f32(sx_in) <= r.x + r.w && f32(sy_in) >= r.y && f32(sy_in) <= r.y + r.h {
             best_top_layer = w.id
         }
     }
     if best_top_layer != 0 do return best_top_layer
-    // 3) Tiled toplevels (focused last so monocle overlap resolves to focused)
+    // 3) Tiled toplevels
     best: u64 = 0
     for i in 0..<app.win_count {
         w := &app.windows[i]
         if !wm.window_mapped(w.record) || w.is_popup do continue
         r := window_screen_rect(w)
-        if f32(x) >= r.x && f32(x) <= r.x + r.w && f32(y) >= r.y && f32(y) <= r.y + r.h {
+        if f32(wx) >= r.x && f32(wx) <= r.x + r.w && f32(wy) >= r.y && f32(wy) <= r.y + r.h {
             if w.id == app.focused_id do return w.id
             best = w.id
         }
     }
     if best != 0 do return best
-    // 4) Background/bottom layer surfaces underneath
-    for i in 0..<app.win_count {
-        w := &app.windows[i]
-        if !w.is_layer || w.record.state != .Layer || !w.record.has_buffer do continue
-        r := window_screen_rect(w)
-        if f32(x) >= r.x && f32(x) <= r.x + r.w && f32(y) >= r.y && f32(y) <= r.y + r.h {
-            return w.id
-        }
-    }
     return 0
 }
 
@@ -1094,13 +1393,25 @@ nested_on_ptr_motion :: proc "c" (user: rawptr, x: i32, y: i32, time_ms: u32) {
     context = runtime.default_context()
     ptr_last_x = x
     ptr_last_y = y
+    if app.mode == .Overview {
+        sid_ov := ptr_hit_test_cam(x, y)
+        if sid_ov != 0 && sid_ov != app.focused_id {
+            if w := find_item(sid_ov); w != nil && wm.window_mapped(w.record) {
+                app.focused_id = sid_ov
+                for i in 0..<app.win_count do app.windows[i].record.focused = (app.windows[i].id == sid_ov)
+                request_redraw()
+            }
+        }
+        return
+    }
     sid := ptr_hit_test(x, y)
     surf_x, surf_y := x, y
     if sid != 0 {
         if w := find_item(sid); w != nil {
             r := window_screen_rect(w)
-            surf_x = i32(f32(x) - r.x + 0.5)
-            surf_y = i32(f32(y) - r.y + 0.5)
+            wx_c, wy_c := scene.screen_to_world_pt(app.cam, f32(x), f32(y))
+            surf_x = i32(wx_c - r.x + 0.5)
+            surf_y = i32(wy_c - r.y + 0.5)
         }
     }
     shim.ts_pointer_send_motion(app.server, sid, x, y, surf_x, surf_y, time_ms)
@@ -1111,6 +1422,16 @@ ptr_last_y: i32
 
 nested_on_ptr_button :: proc "c" (user: rawptr, button: u32, state: u32, time_ms: u32) {
     context = runtime.default_context()
+    if app.mode == .Overview {
+        if state == 1 && button == 0x110 {
+            hit_ov := ptr_hit_test_cam(ptr_last_x, ptr_last_y)
+            if hit_ov != 0 {
+                app.focused_id = hit_ov
+                exit_overview(true)
+            }
+        }
+        return
+    }
     if state == 1 {
         hit := ptr_hit_test(ptr_last_x, ptr_last_y)
         if button == 0x110 { // BTN_LEFT -> dismiss popup grabs when clicking outside a grabbed popup
@@ -1132,6 +1453,7 @@ nested_on_ptr_button :: proc "c" (user: rawptr, button: u32, state: u32, time_ms
 
 nested_on_ptr_axis :: proc "c" (user: rawptr, axis: u32, value120: i32, time_ms: u32) {
     context = runtime.default_context()
+    if app.mode == .Overview do return
     // Convert value120 back to Wayland wl_fixed_t (value * 256 = value120 * 256 / 120)
     fixed := i32((value120 * 256) / 120)
     shim.ts_pointer_send_axis(app.server, axis, fixed, time_ms)
@@ -1188,28 +1510,75 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
     }
 
     // 1) Tiled toplevels: non-focused first, focused last (Monocle safe)
+    mbr, mbg, mbb := mode_accent_color()
+    blur_px: f32 = 0
+    if app.cfg.fx_enabled && app.cfg.fx_blur do blur_px = app.cfg.blur_strength
+    app.fx_draws_last_frame = 0
+    app.direct_draws_last_frame = 0
+
     for pass in 0..<2 {
         for k in 0..<app.win_count {
             w := &app.windows[k]
             if !wm.window_mapped(w.record) || w.is_popup || !w.tex_uploaded || w.tex_id == 0 do continue
-            focused := w.id == app.focused_id
+            focused := (w.id == app.focused_id)
             if (pass == 1) != focused do continue
 
-            rc := window_screen_rect(w)
-            // Modes give distinct border colors
-            br, bg, bb := app.cfg.border_normal_r, app.cfg.border_normal_g, app.cfg.border_normal_b
-            if app.mode == .Move_Resize {
-                br, bg, bb = 1.0, 0.62, 0.15 // move/resize mode: amber
+            rc := visual_screen_rect(w)
+            if rc.w < 1 || rc.h < 1 do continue
+            zoom_k := rc.w / max(f32(w.tex_w), 1.0)
+            if app.mode == .Overview do zoom_k = rc.w / max(1.0, window_screen_rect(w).w)
+
+            alpha: f32 = 1.0
+            scale_k: f32 = 1.0
+            if app.cfg.fx_enabled && app.cfg.open_fade && w.open_init {
+                t := min(max(w.open_spring.x, 0.0), 1.0)
+                alpha = 0.25 + 0.75 * t
+                scale_k = 0.94 + 0.06 * t
             }
+            // Non-selected windows dim slightly in Overview to emphasize selection
+            if app.mode == .Overview && !focused do alpha *= 0.72
+
+            body_x := rc.x + rc.w * (1.0 - scale_k) * 0.5
+            body_y := rc.y + rc.h * (1.0 - scale_k) * 0.5
+            body_w := rc.w * scale_k
+            body_h := rc.h * scale_k
+
+            b: f32 = 1.0
             if focused {
-                b := f32(app.cfg.border_width)
-                if app.mode == .Move_Resize do b = f32(app.cfg.border_width + 1)
-                render.draw_rect(r, app.out_w, app.out_h, rc.x - b, rc.y - b, rc.w + 2*b, rc.h + 2*b, 1.0, true, br, bg, bb, 1.0, false, 0, 0, 1, 1)
-            } else {
-                render.draw_rect(r, app.out_w, app.out_h, rc.x - 1, rc.y - 1, rc.w + 2, rc.h + 2, 1.0, true, 0.20, 0.22, 0.28, 1.0, false, 0, 0, 1, 1)
+                b = f32(app.cfg.border_width)
+                if app.mode != .Normal do b = f32(app.cfg.border_width + 2)
             }
-            render.draw_rect_tex(r, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, 0.0, 1.0, 1.0, w.tex_id)
-            draw_subsurfaces_for(w.id)
+            br, bg, bb: f32
+            if focused {
+                br, bg, bb = mbr, mbg, mbb
+            } else {
+                br, bg, bb = 0.20, 0.22, 0.28
+            }
+            bx := body_x - b * zoom_k
+            by := body_y - b * zoom_k
+            bw := body_w + 2 * b * zoom_k
+            bh := body_h + 2 * b * zoom_k
+            render.draw_rect(r, app.out_w, app.out_h, bx, by, bw, bh, 1.0, true, br, bg, bb, 1.0, false, 0, 0, 1, 1)
+
+            drawn_2pass := false
+            if app.cfg.fx_enabled && w.tex_w > 0 && w.tex_h > 0 {
+                if render.begin_surface_offscreen(r, w.id, w.tex_w, w.tex_h) {
+                    render.draw_rect_tex(r, w.tex_w, w.tex_h, 0, 0, f32(w.tex_w), f32(w.tex_h), 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, 0.0, 1.0, 1.0, w.tex_id)
+                    draw_subsurfaces_mapped(w, 0, 0, f32(w.tex_w), f32(w.tex_h), w.tex_w, w.tex_h)
+                    render.end_surface_offscreen(r, app.out_w, app.out_h)
+                    render.blit_surface_fbo(r, app.out_w, app.out_h, w.id, body_x, body_y, body_w, body_h,
+                                            alpha, app.cfg.corner_radius * zoom_k, blur_px, f32(w.tex_w), f32(w.tex_h))
+                    drawn_2pass = true
+                    app.fx_draws_last_frame += 1
+                } else {
+                    render.end_surface_offscreen(r, app.out_w, app.out_h)
+                }
+            }
+            if !drawn_2pass {
+                render.draw_rect_tex(r, app.out_w, app.out_h, body_x, body_y, body_w, body_h, alpha, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, 0.0, 1.0, 1.0, w.tex_id)
+                draw_subsurfaces_mapped(w, body_x, body_y, body_w, body_h, app.out_w, app.out_h)
+                app.direct_draws_last_frame += 1
+            }
         }
     }
 
@@ -1226,7 +1595,7 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
     for i in 0..<app.win_count {
         w := &app.windows[i]
         if !w.is_popup || w.record.state != .Popup || !w.tex_uploaded || w.tex_id == 0 do continue
-        rc := window_screen_rect(w)
+        rc := visual_screen_rect(w)
         if rc.w < 2 || rc.h < 2 do continue
         render.draw_rect(r, app.out_w, app.out_h, rc.x - 1, rc.y - 1, rc.w + 2, rc.h + 2, 1.0, true, 0.12, 0.12, 0.14, 1.0, false, 0, 0, 1, 1)
         render.draw_rect_tex(r, app.out_w, app.out_h, rc.x, rc.y, rc.w, rc.h, 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, 0.0, 1.0, 1.0, w.tex_id)
@@ -1299,6 +1668,252 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
 import "core:time"
 time_ms_now :: proc() -> i64 {
     return time.to_unix_nanoseconds(time.now()) / 1000000
+}
+
+
+m5_ticks := 0
+m5_sel_id: u64 = 0
+m5_w_before: f32 = 0
+m5_saw_2pass: bool = false
+m5_blur_done: bool = false
+
+m5_fail :: proc(msg: string) {
+    fmt.eprintf("[m5-test] FAIL: %s\n", msg)
+    app.self_test_failed = true
+    shim.ts_server_stop(app.server)
+}
+
+m5_mapped_count :: proc() -> int {
+    n := 0
+    for i in 0..<app.win_count {
+        w := &app.windows[i]
+        if !w.is_layer && !w.is_popup && !w.is_subsurface && wm.window_mapped(w.record) do n += 1
+    }
+    return n
+}
+
+m5_save :: proc(name: string) {
+    path, _ := strings.concatenate({"/tmp/", name}, context.temp_allocator)
+    if path == "" do return
+    ok := save_frontbuffer_ppm(path)
+    fmt.printf("[m5-test] saved %s ok=%v\n", path, ok)
+    request_redraw()
+}
+
+m5_self_test_cb :: proc "c" (data: rawptr) -> c.int {
+    context = runtime.default_context()
+    m5_ticks += 1
+    t := m5_ticks
+    fmt.printf("[m5-test] tick %d mode=%v layout=%v mapped=%d cam=(%.1f,%.1f,z=%.3f) fx=%d direct=%d\n",
+        t, app.mode, app.layout_kind, m5_mapped_count(), app.cam.cx, app.cam.cy, app.cam.zoom,
+        app.fx_draws_last_frame, app.direct_draws_last_frame)
+
+    switch t {
+    case 1, 2, 3, 4:
+        app.cfg.fx_enabled = true
+        app.cfg.open_fade = true
+        app.cfg.corner_radius = 14
+        spawn_terminal()
+    case 5:
+        if m5_mapped_count() < 4 {
+            m5_fail("fewer than 4 foot windows mapped")
+            return 1
+        }
+        apply_layout()
+        // Trigger two frames so FBO pass and open fade run before capture
+        for i in 0..<2 { _ = step_springs(0.25); _ = step_springs(0.25) }
+        if app.fx_draws_last_frame > 0 do m5_saw_2pass = true
+    case 6:
+        if app.fx_draws_last_frame == 0 {
+            m5_fail("expected 2-pass FBO draws with [effects] enabled")
+            return 1
+        }
+        m5_saw_2pass = true
+        if !m5_blur_done {
+            m5_save("m5_1_effects.ppm")
+            app.cfg.fx_blur = true
+            app.cfg.blur_strength = 3.0
+            m5_blur_done = true
+            m5_ticks = 5
+            request_redraw()
+        } else {
+            m5_save("m5_1b_blur.ppm")
+            app.cfg.fx_blur = false
+            request_redraw()
+            // Advance into tick 7 actions next tick by not skipping 7
+        }
+    case 7:
+        // Verify key bindings for Normal mode
+        if wm.resolve_mode_binding(u32(0x76), .Normal, true, false) != .Toggle_Overview ||
+           wm.resolve_mode_binding(u32(0x67), .Normal, true, false) != .Toggle_Grid ||
+           wm.resolve_mode_binding(wm.XKB_KEY_l, .Normal, true, false) != .Enter_Layout_Mode {
+            m5_fail("Alt+V / Alt+G / Alt+L bindings not resolved in Normal mode")
+            return 1
+        }
+        handle_wm_action(wm.resolve_mode_binding(u32(0x76), .Normal, true, false))
+        if app.mode != .Overview {
+            m5_fail("Alt+V did not enter Overview")
+            return 1
+        }
+        if app.cam_target_z >= 0.95 {
+            m5_fail("Overview camera target zoom not zoomed out")
+            return 1
+        }
+    case 8:
+        // Camera springs should have converged after ~1.4s
+        if math.abs(app.cam.zoom - app.cam_target_z) > 0.01 {
+            fmt.printf("[m5-test] camera still settling: zoom=%.3f target=%.3f\n", app.cam.zoom, app.cam_target_z)
+            request_redraw()
+            m5_ticks = 7 // retry next tick
+            return 0
+        }
+        // Inverse camera transform check: window center roundtrip
+        for i in 0..<app.win_count {
+            w := &app.windows[i]
+            if wm.window_mapped(w.record) && !w.is_popup && !w.is_layer {
+                rc := visual_screen_rect(w)
+                wx, wy := scene.screen_to_world_pt(app.cam, rc.x + rc.w*0.5, rc.y + rc.h*0.5)
+                wr := window_screen_rect(w)
+                if math.abs((wx - (wr.x + wr.w*0.5))) > 1.0 || math.abs((wy - (wr.y + wr.h*0.5))) > 1.0 {
+                    m5_fail("screen_to_world inverse camera mismatch on window center")
+                    return 1
+                }
+                break
+            }
+        }
+        m5_save("m5_2_overview.ppm")
+        // Directional selection without committing focus
+        prev_sel := app.focused_id
+        handle_wm_action(wm.resolve_mode_binding(wm.XKB_KEY_l, .Overview, false, false))
+        if app.mode != .Overview {
+            m5_fail("selection key exited Overview unexpectedly")
+            return 1
+        }
+        if app.focused_id == prev_sel {
+            handle_wm_action(wm.resolve_mode_binding(wm.XKB_KEY_j, .Overview, false, false))
+        }
+        if app.focused_id == prev_sel {
+            fmt.println("[m5-test] WARN: directional focus did not change in Overview (trying next)")
+            handle_wm_action(.Focus_Next)
+        }
+        m5_sel_id = app.focused_id
+    case 9:
+        // Commit selection with Enter
+        handle_wm_action(wm.resolve_mode_binding(wm.XKB_KEY_RETURN, .Overview, false, false))
+        if app.mode != .Normal {
+            m5_fail("Enter did not exit Overview on commit")
+            return 1
+        }
+        if app.focused_id != m5_sel_id {
+            m5_fail("Overview commit did not focus selected window")
+            return 1
+        }
+        if app.cam_target_z != 1.0 {
+            m5_fail("Overview exit did not reset camera zoom target to 1.0")
+            return 1
+        }
+        fmt.println("[m5-test] Overview select + commit + inverse camera OK")
+    case 10:
+        // Toggle Grid via Alt+G binding
+        handle_wm_action(wm.resolve_mode_binding(u32(0x67), .Normal, true, false))
+        if app.layout_kind != .Grid {
+            m5_fail("Alt+G did not switch to Grid layout")
+            return 1
+        }
+        ids: [64]u64
+        rects: [64]wm.Rect
+        n := compute_tiled_rects(ids[:], rects[:])
+        if n != 4 {
+            m5_fail("Grid expected 4 rects")
+            return 1
+        }
+        // Expect a non-degenerate grid: >1 distinct x and >1 distinct y
+        xs: [64]f32
+        ys: [64]f32
+        nx, ny := 0, 0
+        for i in 0..<n {
+            ux, uy := true, true
+            for k in 0..<nx { if math.abs(xs[k] - rects[i].x) < 1 do ux = false }
+            for k in 0..<ny { if math.abs(ys[k] - rects[i].y) < 1 do uy = false }
+            if ux { xs[nx] = rects[i].x; nx += 1 }
+            if uy { ys[ny] = rects[i].y; ny += 1 }
+        }
+        if nx < 2 || ny < 2 {
+            m5_fail("Grid rects are not 2D grid shaped")
+            return 1
+        }
+        for i in 0..<3 { _ = step_springs(0.2) }
+        request_redraw()
+    case 11:
+        if math.abs(app.cam.zoom - 1.0) > 0.01 {
+            m5_ticks = 10
+            request_redraw()
+            return 0
+        }
+        m5_save("m5_3_grid.ppm")
+        // Back to BSP for branch-ratio Layout_Edit test
+        handle_wm_action(.Toggle_Grid) // Grid -> Master_Stack
+        app.layout_kind = .BSP
+        apply_layout()
+        handle_wm_action(wm.resolve_mode_binding(wm.XKB_KEY_l, .Normal, true, false))
+        if app.mode != .Layout_Edit {
+            m5_fail("Alt+L did not enter Layout_Edit mode")
+            return 1
+        }
+        gr, gg, gb := mode_accent_color()
+        if !(gg > gr && gg > gb) {
+            m5_fail("Layout_Edit accent color is not green")
+            return 1
+        }
+        fid := app.focused_id
+        ids: [64]u64
+        rects: [64]wm.Rect
+        n := compute_tiled_rects(ids[:], rects[:])
+        for i in 0..<n {
+            if ids[i] == fid { m5_w_before = rects[i].w }
+        }
+        handle_wm_action(wm.resolve_mode_binding(wm.XKB_KEY_l, .Layout_Edit, false, false)) // l -> Resize_H_Grow
+        n2 := compute_tiled_rects(ids[:], rects[:])
+        w_after: f32
+        for i in 0..<n2 {
+            if ids[i] == fid { w_after = rects[i].w }
+        }
+        fmt.printf("[m5-test] Layout_Edit resize focused w: %.1f -> %.1f\n", m5_w_before, w_after)
+        if math.abs(w_after - m5_w_before) < 0.5 {
+            // Try vertical shrink if horizontal split unchanged
+            handle_wm_action(wm.resolve_mode_binding(wm.XKB_KEY_j, .Layout_Edit, false, false))
+        }
+        for i in 0..<3 { _ = step_springs(0.2) }
+        request_redraw()
+    case 12:
+        m5_save("m5_4_layout_edit.ppm")
+        handle_wm_action(wm.resolve_mode_binding(wm.XKB_KEY_ESCAPE, .Layout_Edit, false, false))
+        if app.mode != .Normal {
+            m5_fail("Esc did not exit Layout_Edit")
+            return 1
+        }
+    case 13:
+        // Disable effects: verify direct 1-pass path draws
+        app.layout_kind = .Master_Stack
+        app.cfg.fx_enabled = false
+        apply_layout()
+        request_redraw()
+    case 14:
+        if app.direct_draws_last_frame == 0 || app.fx_draws_last_frame != 0 {
+            fmt.printf("[m5-test] direct=%d fx=%d (waiting for frame)\n", app.direct_draws_last_frame, app.fx_draws_last_frame)
+            request_redraw()
+            return 0
+        }
+        m5_save("m5_5_no_effects.ppm")
+        if !m5_saw_2pass {
+            m5_fail("2-pass path was never observed")
+            return 1
+        }
+        fmt.println("[self-test] PASS")
+        shim.ts_server_stop(app.server)
+        return 1
+    }
+    return 0
 }
 
 dump_frame_timer_cb :: proc "c" (data: rawptr) -> c.int {
@@ -1390,6 +2005,8 @@ main :: proc() {
             cfg_arg = args[i+1]
         } else if args[i] == "--m3-test" {
             app.m3_test = true
+        } else if args[i] == "--m5-test" {
+            app.m5_test = true
         } else if args[i] == "--m3b-test" {
             app.m3b_test = true
         } else if args[i] == "--fcitx" {
@@ -1586,6 +2203,9 @@ main :: proc() {
         else do shim.ts_nested_destroy(app.nested)
     }
 
+    app.cam_target_cx = f32(app.out_w) * 0.5
+    app.cam_target_cy = f32(app.out_h) * 0.5
+    app.cam_target_z = 1.0
     redraw_callback(nil)
     if use_tty {
         if rc := shim.ts_tty_start_loop_integrations(app.server, redraw_callback, nil); rc != 0 {
@@ -1608,6 +2228,13 @@ main :: proc() {
     if app.m3b_test {
         app.self_test_failed = false
         shim.ts_server_add_timer(app.server, 1500, m3b_self_test_cb, nil)
+    }
+    if app.m5_test {
+        app.self_test_failed = false
+        app.cam.zoom = 1
+        app.cam.cx = f32(app.out_w) * 0.5
+        app.cam.cy = f32(app.out_h) * 0.5
+        shim.ts_server_add_timer(app.server, 700, m5_self_test_cb, nil)
     }
 
     if use_tty {
