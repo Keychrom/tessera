@@ -43,3 +43,14 @@ test_modal_mode_transitions_and_resize :: proc(t: ^testing.T) {
     testing.expect(t, resolve_mode_binding(XKB_KEY_RETURN, .Move_Resize, false, false) == .Exit_Move_Mode, "Return exits")
     testing.expect(t, resolve_mode_binding(XKB_KEY_r, .Move_Resize, true, false) == .Exit_Move_Mode, "r exits")
 }
+
+@(test)
+test_m10_window_state_shortcuts :: proc(t: ^testing.T) {
+    testing.expect(t, resolve_mode_binding(XKB_KEY_f, .Normal, true, false) == .Toggle_Fullscreen)
+    testing.expect(t, resolve_mode_binding(XKB_KEY_x, .Normal, true, false) == .Toggle_Maximize)
+    testing.expect(t, resolve_mode_binding(XKB_KEY_x_upper, .Normal, true, true) == .Toggle_Maximize)
+    testing.expect(t, resolve_mode_binding(XKB_KEY_z, .Normal, true, false) == .Minimize_Focused)
+    testing.expect(t, resolve_mode_binding(XKB_KEY_u, .Normal, true, false) == .Restore_Minimized)
+    testing.expect(t, resolve_mode_binding(XKB_KEY_f, .Normal, false, false) == .None)
+    testing.expect(t, resolve_mode_binding(XKB_KEY_x, .Move_Resize, false, false) == .None)
+}

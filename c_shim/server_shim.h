@@ -19,6 +19,15 @@ int ts_presentation_presented_count(ts_server *s);
 int ts_presentation_discarded_count(ts_server *s);
 void ts_xdg_set_state_cb(ts_server *s, void (*cb)(void *user, uint64_t sid, int maximized, int fullscreen,
                                                  int32_t min_w, int32_t min_h, int32_t max_w, int32_t max_h), void *user);
+void ts_xdg_set_minimized_cb(ts_server *s, void (*cb)(void *user, uint64_t sid), void *user);
+void ts_xdg_clear_minimized_flag(ts_server *s, uint64_t surface_id);
+void ts_xdg_set_toplevel_bounds_state(ts_server *s, uint64_t surface_id, int32_t maximized, int32_t fullscreen);
+void ts_server_set_refresh_mhz(ts_server *s, uint32_t refresh_mhz);
+void ts_server_set_refresh_ns_estimate(ts_server *s, uint64_t refresh_ns);
+uint64_t ts_server_get_refresh_ns(ts_server *s);
+void ts_server_notify_vblank_ns(ts_server *s, uint64_t vblank_ns);
+void ts_surface_get_crop_uv(ts_server *s, uint64_t surface_id,
+                            float *out_u0, float *out_v0, float *out_u1, float *out_v1);
 
 
 /*

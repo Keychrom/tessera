@@ -103,6 +103,10 @@ Action_Kind :: enum {
     Toggle_Overview,
     Overview_Select,
     Overview_Cancel,
+    Toggle_Fullscreen,
+    Toggle_Maximize,
+    Minimize_Focused,
+    Restore_Minimized,
 }
 
 Key_Bind :: struct {
@@ -157,6 +161,10 @@ resolve_mode_binding :: proc(keysym: u32, mode: Mode, mod_down: bool, shift_down
         case XKB_KEY_g, XKB_KEY_G_upper:           return .Toggle_Grid
         case XKB_KEY_l, XKB_KEY_L_upper:           return .Enter_Layout_Mode
         case XKB_KEY_v, XKB_KEY_V_upper:           return .Toggle_Overview
+        case XKB_KEY_f, XKB_KEY_F_upper:           return .Toggle_Fullscreen
+        case XKB_KEY_x, XKB_KEY_x_upper:           return .Toggle_Maximize
+        case XKB_KEY_z, XKB_KEY_Z_upper:           return .Minimize_Focused
+        case XKB_KEY_u, XKB_KEY_U_upper:           return .Restore_Minimized
         }
         return .None
 
@@ -215,6 +223,14 @@ resolve_mode_binding :: proc(keysym: u32, mode: Mode, mod_down: bool, shift_down
 
 XKB_KEY_G_upper :: 0x0047
 XKB_KEY_V_upper :: 0x0056
+XKB_KEY_f :: 0x0066
+XKB_KEY_F_upper :: 0x0046
+XKB_KEY_x :: 0x0078
+XKB_KEY_x_upper :: 0x0058
+XKB_KEY_z :: 0x007A
+XKB_KEY_Z_upper :: 0x005A
+XKB_KEY_u :: 0x0075
+XKB_KEY_U_upper :: 0x0055
 XKB_KEY_B_upper :: 0x0042
 
 resolve_alt_binding :: proc(keysym: u32, mode: Mode) -> Action_Kind {

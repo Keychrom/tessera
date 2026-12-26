@@ -33,6 +33,7 @@ Config :: struct {
     fx_blur:         bool, // background/window content blur (off by default: cost)
     blur_strength:   f32, // px radius 0..16
     open_fade:       bool, // scale/alpha spring on newly mapped windows
+    display_scale:   f32,  // [display] output scale in 1.0..4.0 (integer or fractional, e.g. 1.5)
 }
 
 Parse_Error :: struct {
@@ -74,6 +75,7 @@ default_config :: proc() -> Config {
         fx_blur = false,
         blur_strength = 4.0,
         open_fade = true,
+        display_scale = 1.0,
     }
     set_cstr_buf(&c.spawn_command, &c.spawn_command_n, "foot")
     return c
@@ -213,6 +215,7 @@ parse_text :: proc(text: string, err: ^Parse_Error) -> (cfg: Config, ok: bool) {
             case "visual":      section = "visual"
             case "modifier":    section = "modifier"
             case "effects":     section = "effects"
+            case "display":     section = "display"
             case:
                 err^ = Parse_Error{line = line_no, message = fmt.tprintf("unknown section [%s]", name)}
                 return cfg, false
@@ -361,6 +364,18 @@ parse_text :: proc(text: string, err: ^Parse_Error) -> (cfg: Config, ok: bool) {
                 b, e := parse_bool_val(val, line_no, "open_fade")
                 if e.line != 0 { err^ = e; return cfg, false }
                 cfg.open_fade = b
+            }
+
+        case "display":
+            switch key {
+            case "scale":
+                v, e := parse_float_val(val, line_no, "display.scale")
+                if e.line != 0 { err^ = e; return cfg, false }
+                if v < 1.0 || v > 4.0 {
+                    err^ = Parse_Error{line = line_no, message = "display.scale must be between 1.0 and 4.0"}
+                    return cfg, false
+                }
+                cfg.display_scale = v
             }
 
         case "modifier":

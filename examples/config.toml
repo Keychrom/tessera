@@ -28,6 +28,11 @@ blur = false              # 窓コンテンツへの簡易ブラーをかける�
 blur_strength = 4.0       # ブラー強さ (0.5..16)
 open_fade = true          # 新規マップ窓のフェードイン・スケール補間
 
+[display]
+# M10: 出力スケール (1.0..4.0)。ライブリロード対応。
+# 整数 wl_output.scale = ceil(scale) と wp_fractional_scale_v1 の preferred_scale = round(scale*120) を一括設定します。
+scale = 1.0
+
 [modifier]
 # コンポジターの修飾キー: "Alt" または "Super"
 key = "Alt"

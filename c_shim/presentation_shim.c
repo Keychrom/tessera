@@ -116,10 +116,17 @@ void ts_presentation_after_present(ts_server *s) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return;
     uint64_t sec = (uint64_t)ts.tv_sec;
+    uint32_t nsec_v = (uint32_t)ts.tv_nsec;
+    if (s->last_vblank_ns != 0) {
+        sec = s->last_vblank_ns / 1000000000ULL;
+        nsec_v = (uint32_t)(s->last_vblank_ns % 1000000000ULL);
+        s->last_vblank_ns = 0;
+    }
     uint32_t sec_hi = (uint32_t)(sec >> 32);
     uint32_t sec_lo = (uint32_t)(sec & 0xffffffffu);
-    uint32_t nsec = (uint32_t)ts.tv_nsec;
-    uint32_t refresh_ns = 16666666u; /* 60 Hz default (wl_output advertises 60000 mHz) */
+    uint32_t nsec = nsec_v;
+    uint64_t rns64 = s->refresh_ns > 0 ? s->refresh_ns : 16666667ULL;
+    uint32_t refresh_ns = rns64 > 0xffffffffULL ? 0xffffffffu : (uint32_t)rns64;
 
     int delivered = 0;
     ts_surface_ctx *sc;

@@ -1,6 +1,8 @@
-# Waylandコンポジター 設計仕様書（開発版 v0.12）
+# Waylandコンポジター 設計仕様書（開発版 v0.14）
 
-> **現在の版（v0.13）**: M9 として `wp_presentation`（`presentation-time` v2、`clock_id=CLOCK_MONOTONIC`、`feedback` の `sync_output`／`presented`／`discarded` ライフサイクル）、HiDPI 対応（整数 `buffer_scale` のバッファを原寸テクスチャ化して描画矩形で論理サイズへ縮小する GPU 経路、および `wp_fractional_scale_v1` の `preferred_scale` に基づく 120 分率論理サイズ算出）、`xdg-shell` の最大化／フルスクリーン状態（排他的な state 遷移、`MAXIMIZED`／`FULLSCREEN` configure states と `TILED_*` の切替、層別の描画順とポインタ振り分け）と `set_min_size`／`set_max_size` の double-buffer 検証・WM クランプを実装した。`--m9-test` によるプロトコル・ピクセル・スクリーンショット検証と既存全回帰の PASS を確認済み。詳細は §18 に記載。
+> **現在の版（v0.14）**: M10 として `wp_viewporter` v1（`set_source`／`set_destination` の UV クロップ＆スケーリング描画、double-buffer、`viewport_exists`・`bad_value`・`bad_size`・`out_of_buffer`・`no_surface` の各プロトコルエラー）、TOML `[display] scale`（1.0〜4.0）とライブリロードによる `wl_output.scale`・`preferred_frac_120`・モード解像度の一括更新、`wp_presentation` の動的 `refresh_ns`（`refresh_mhz` から算出、DRM モード連動）、最小化（`xdg_toplevel.set_minimized` と `Alt+Z`／`Alt+U`）、WM ショートカットからの最大化（`Alt+X`）／フルスクリーン（`Alt+F`）、インタラクティブリサイズ（`xdg_toplevel.resize` 要求と `Alt`＋右ドラッグ）を実装した。`--m10-test` と既存全回帰（M1〜M9 相当の 9 本＋M10）の PASS、スクリーンショット目視確認を済ませた。詳細は §19 に記載。
+
+> **進捗メモ（v0.13）**: M9 として `wp_presentation`（`presentation-time` v2、`clock_id=CLOCK_MONOTONIC`、`feedback` の `sync_output`／`presented`／`discarded` ライフサイクル）、HiDPI 対応（整数 `buffer_scale` のバッファを原寸テクスチャ化して描画矩形で論理サイズへ縮小する GPU 経路、および `wp_fractional_scale_v1` の `preferred_scale` に基づく 120 分率論理サイズ算出）、`xdg-shell` の最大化／フルスクリーン状態（排他的な state 遷移、`MAXIMIZED`／`FULLSCREEN` configure states と `TILED_*` の切替、層別の描画順とポインタ振り分け）と `set_min_size`／`set_max_size` の double-buffer 検証・WM クランプを実装した。`--m9-test` によるプロトコル・ピクセル・スクリーンショット検証と既存全回帰の PASS を確認済み。詳細は §18 に記載。
 
 > **進捗メモ（v0.11）**: M7 としてサーバーサイドカーソル（`wl_pointer.set_cursor` の role 検証・cursor ロール 6・hotspot 反映・NULL 時の内蔵フォールバック矢印描画）と `xdg_activation_v1` v1（使い捨てランダムトークンによるフォーカス昇格）を実装した。あわせて TTY 起動ラッパー `assets/tessera-session` とインストーラ `scripts/install.sh`（`/usr/share/wayland-sessions/tessera.desktop` 配置）を整備し、`--m7-test` でカーソル画像・role 変更プロトコルエラー・トークン使い回し拒否を自動検証した。詳細は §16 に記載。
 
@@ -892,3 +894,97 @@ M3 を一度に実装すると検証対象が大きくなりすぎるため、�
 - **スケールと出力の統合が手動 API 依存**: `ts_server_set_output_scale(s, output_scale_int, preferred_frac_120)` は C API として `wl_output` の `scale` イベント再送には対応するが、M9 の既定起動では `output_scale=1` のままであり、設定ファイル `[display]` 等からの自動配線やモニターごとの `preferred_frac_120` 切替（`wl_output` エンター／リーブ連動の per-output scale）は未実装。整数 `buffer_scale` と `fractional_scale` が同時に使われる非標準的な組合せでは整数 `buffer_scale` を優先する。
 - **単一出力・DND / サイズヒントの残課題**: `set_fullscreen(output)` は `output` の所有権・インターフェース検証のみを行い、複数モニター間での指定出力切替は単一出力モデル上無視される。`set_min_size` / `set_max_size` はタイルと最大化の目標サイズにはクランプとして効くが、マウスによるインタラクティブリサイズ（`tl_resize`）へのエッジ移動量クランプ、`xdg_toplevel` の `set_minimized`（最小化状態のタスクバー管理）、WM ショートカットからの最大化／フルスクリーン切り替えバインドはまだ実装していない。
 - **実機 TTY・実モニターでの HiDPI 検証**: 本マイルストーンの検証は WSLg nested（1280×720・ソフトウェア GLES3）で行っており、4K/Retina パネルや可変リフレッシュレート（VRR）環境の実機 DRM 出力における sharpness・負荷・表示品質は未測定である。
+
+---
+
+## 19. M10 実装の設計記録（`wp_viewporter`・`[display] scale`・最小化とインタラクティブリサイズ）
+
+### 19.1 `wp_viewporter`（v1）と UV クロップ描画
+
+- **プロトコル定義と C シム**: `protocols/viewporter.xml`（Copyright © 2016-2018 Collabora, Ltd. ほか、MIT）を同梱し、`c_shim/viewporter_shim.c` に `wp_viewporter` v1 global と `wp_viewport` オブジェクトを実装した。サーバー初期化チェーン（`ts_server_create`）で `ts_viewporter_init` を呼び、`wl_surface` 破棄時に `ts_viewporter_on_surface_destroyed` で `vp_ctx`・`destroy_listener`・`viewport_res` 参照を解放する。
+- **`get_viewport` の検証**: 対象 `surface` がリクエスト元 `wl_client` の所有かつ有効なサーフェスかを検査し、他クライアントの surface や未知 ID には `wl_display` の `invalid_object` を post する。既に `sc->viewport_res` が存在する surface に再呼び出しされた場合は `WP_VIEWPORTER_ERROR_VIEWPORT_EXISTS`（コード 0）を post する。
+- **リクエスト時検証（`set_source`・`set_destination`）**:
+  - `set_source(x, y, width, height)` は `x/y/width/height` を 24.8 固定小数点（`wl_fixed_t` の 256 分率）として `vp_p_sx/sy/sw/sh` に保存する。`width <= 0 || height <= 0` または `x < 0 || y < 0`（値検証前に `wl_fixed_to_double` を使わず整数部・符号を判定）の場合は `WP_VIEWPORT_ERROR_BAD_VALUE`（コード 0）を post する。
+  - `set_destination(width, height)` は `width <= 0 || height <= 0` で `WP_VIEWPORT_ERROR_BAD_VALUE` を post する。唯一の例外として仕様で定められた destination 解除のペア `width == -1 && height == -1` は `bad_value` にせず、両方とも `-1` にリセットして destination 未設定へ戻す（片方だけが負・0 の場合は拒否される）。
+  - viewport オブジェクトの破棄（`wp_viewport.destroy`）では surface 側の `vp_p_*`／`vp_c_*` と `viewport_res` をすべてクリアし、次回 commit からクロップなしの描画に戻る（仕様どおり、クロップ状態は surface ではなく `wp_viewport` オブジェクトの lifetime に紐づく）。
+- **commit 時の確定とサイズ算出（`ts_viewporter_on_commit`）**:
+  - `surface_handle_commit` から従来の `buffer_scale` による `pending_w/h` 算出より先に `ts_viewporter_on_commit(sc)` を呼ぶ。`set_source` が設定されていて `set_destination` が未設定のとき、source サイズは整数でなければならないため `(sw & 0xff) != 0 || (sh & 0xff) != 0`（固定小数点の小数部が非ゼロ）なら `WP_VIEWPORT_ERROR_BAD_SIZE`（コード 1）を post して commit を拒否する。この検査はバッファ有無・NULL バッファ commit より先に行う。
+  - 検証通過後、`vp_p_*` を `vp_c_*`（確定済み current 状態）へコピーし、コミット後に有効となるコンテンツ寸法 `(bw, bh)` を決定する。有効なバッファがない（NULL attach 後、または未表示）場合は `pending_w/h` を 0 にして通常の非表示処理へ戻す。
+  - 整数 `buffer_scale` が 1 より大きいときは `base_w = bw/scale, base_h = bh/scale`（割り切れなければ `WL_SURFACE_ERROR_INVALID_SIZE`）を基準面とし、source 矩形の右下が `base_w*256`・`base_h*256` を超える（または `sx/sy < 0`）場合は `WP_VIEWPORT_ERROR_OUT_OF_BUFFER`（コード 2）を post する。
+  - 論理サイズは `destination` があれば `(dst_w, dst_h)`、`destination` 未設定かつ `source` があれば `(sw/256, sh/256)`、どちらもなければ `(base_w, base_h)` とする。`1..TESSERA_MAX_SURFACE_DIM` 外なら `WL_SURFACE_ERROR_INVALID_SIZE` を post する。なお viewport を使わない fractional scale サーフェス（`use_fractional_scale` で `frac_scale_120 != 120`）の既存論理サイズ丸め `round(w*120/frac_scale_120)` は従来どおりフォールバックとして残す（プロトコル上の正準経路は `wp_viewporter` 併用である点を README に明記）。
+  - surface 破棄後に `wp_viewport` の `set_source`／`set_destination` が呼ばれた場合は `vp_check_surface` が `WP_VIEWPORT_ERROR_NO_SURFACE`（コード 3）を post する（`ts_vp_ctx.surface_alive` フラグで判定し、surface 側の `sc` ポインタ参照が残っていてもダングリング参照しない）。
+- **描画側の UV マッピング（`ts_surface_get_crop_uv` と `scene.crop_uv_rect`）**:
+  - Odin の `uv_rect_of(w)` は `y_invert`（dmabuf の上下反転）を考慮した `tex_uv_rect` をベースに、`ts_surface_get_crop_uv` が返す正規化クロップ矩形 `[cu0,cv0,cu1,cv1]` を `scene.crop_uv_rect` に通してテクスチャ UV `[tu1,tv1,tu2,tv2]` に変換する。2 パス FBO 経路と 1 パス直接描画の両方でこの UV を使うため、2x 整数スケール・`Y_INVERT` 付き dmabuf・クロップの組合せでも座標がズレない。
+  - UV 換算は `src` が基準面（`bw/scale`）のピクセル座標系であることに注意し、`u0 = (sx/256)*scale/bw` のように物理バッファ寸法で正規化する。
+
+### 19.2 テクスチャアップロード後のバッファライフタイムと `base_buf_w/h`・`content_present`
+
+- tessera は `wl_surface.commit` で SHM／dmabuf ピクセルを GPU テクスチャへコピー（または EGLImage として参照）した直後に `wl_buffer_send_release` を送り、`sc->current_buffer = NULL` にしてサーフェスの現在バッファ参照を手放す設計になっている（M6 以前からのリソース管理方針）。そのため Wayland の `wl_surface.current_buffer` 相当のポインタが commit 完了後に NULL になる点が、標準的なコンポジターの実装例と異なる。
+- この設計のまま `current_buffer` を参照して viewport の `out_of_buffer` 判定や UV 計算を行うと、コミット直後のクロップが「バッファなし」と誤判定される。そこで `ts_surface_ctx` に `base_buf_w, base_buf_h`（直近コミットされた物理バッファのピクセル寸法）と `content_present`（非 NULL コンテンツが現在面にあるか）を追加し、`server_shim.c` の各ロールの commit 経路（role 5〜8 の plain surface 群と toplevel／xdg_popup 経路）で非 NULL attach 時に更新・NULL attach 時にクリアするようにした。
+- `ts_viewporter_on_commit` の attach なし commit 時の再評価（`set_destination` だけを変更して commit した場合など）と `ts_surface_get_crop_uv` はこの `base_buf_w/h`・`content_present` を参照するため、テクスチャアップロード後に `current_buffer` が解放・NULL 化されていてもクロップ UV と論理サイズが維持される。dmabuf の GPU テクスチャ（EGLImage）経路では `wl_buffer` 自体は次コミットまで保持されるが、SHM 経路の release と状態管理を一本化するため `content_present` 判定に統一した。
+
+### 19.3 TOML `[display] scale` と分数スケール・`wl_output` 出力モードの統合
+
+- **設定項目**: `src/config/config.odin` の `Config` に `display_scale: f32`（デフォルト `1.0`）を追加し、`[display]` セクションの `scale` キーとして解析する。値域は `1.0..4.0` 固定で、範囲外や非数値は行番号付きエラーとして拒否し、ライブリロード時は前の設定を維持する。
+- **`output_scale_plan`（`src/scene/presentation_scale_policy.odin`）**:
+  - `wl_output.scale` に広告する整数スケールは `wl_scale = ceil(scale)`（`1..4` にクランプ）。例: `1.0 → 1`、`1.25 → 2`、`1.5 → 2`、`2.0 → 2`、`3.5 → 4`。
+  - `wp_fractional_scale_v1` の `preferred_scale` に広告する 120 分率は `preferred_frac_120 = round(scale * 120)`（`120..480` にクランプ）。例: `1.0 → 120`、`1.25 → 150`、`1.5 → 180`、`2.0 → 240`。
+  - この変換は純粋関数として `output_scale_plan` に切り出し、`presentation_scale_policy_test.odin` で 4 代表値と範囲外の丸めを単体テストしている。
+- **反映経路（`apply_cfg_to_app`）**: 設定適用（起動時・400ms mtime 監視・`SIGHUP` のすべて）で `scene.output_scale_plan(c.display_scale)` を評価し、`ts_server_set_output_scale(server, plan.wl_scale, plan.preferred_frac_120)` を呼ぶ。
+  - C 側（`server_shim.c`）では `s->output_scale`・`s->preferred_frac_120` を更新し、既存の `wl_output` リソースに `wl_output_send_scale` を送ってから `wl_output_send_mode`（`width = logical_w * output_scale`、`height = logical_h * output_scale`、物理サイズ mm も比率換算）を再送する。つまり `wl_output` の mode サイズはバッファピクセル基準（scale=2 のとき `2560x1440`）になり、論理作業領域は `1280x720` のまま保たれる。
+  - あわせて `ts_scale_broadcast_preferred(s, preferred_frac_120)` で既存の全 `wp_fractional_scale_v1` オブジェクトへ `preferred_scale` を再送する。既存サーフェスの `frac_scale_120` も新値へ更新し、viewporter 非使用時の論理サイズ再計算に反映する（ライブリロード直後にクライアントへ `configure` が再送される）。整数スケールのみをサポートする従来型クライアントは `wl_output.scale = ceil(scale)` に従って整数倍バッファを描き、コンポジターが論理サイズへスケーリングして表示する。
+
+### 19.4 `wp_presentation` のリフレッシュ周期（`refresh_ns`）動的化
+
+- `server_shim.c` に `output_refresh_mhz`（デフォルト `60000` mHz）と `refresh_ns`（デフォルト `16666667` ns）を追加し、`ts_server_set_refresh_mhz(s, refresh_mhz)` で更新できるようにした。計算式は `refresh_ns = (1000000000000ULL + mhz/2) / mhz`（四捨五入で整数除算の誤差を補正）。例: `120000` mHz → `8333333` ns。
+- `wl_output` の `mode` イベントに広告するリフレッシュレートも `s->output_refresh_mhz`（未設定時は 60000）から算出するよう変更し、`wl_output.scale` 変更時の `mode` 再送でも広告値が 60000 に戻らないようにした。
+- TTY バックエンド（`tty_shim.c`）では接続された DRM モードのリフレッシュレート（mHz）を `ts_server_set_refresh_mhz` へ渡す経路を追加し、物理ディスプレイのリフレッシュ周期を `wp_presentation` と `wl_output` の両方に使うようにした（M10 テストでは 120 Hz を明示設定して検証）。
+- `presentation_shim.c` の `presented` イベントは `s->refresh_ns`（`ts_server_get_refresh_ns`）を使って `refresh_ns` フィールドを埋めるように変更した（M9 までは `16666666` 固定だった）。`presented` のタイムスタンプ自体は引き続きフレーム完了処理時の `CLOCK_MONOTONIC` であり、ハードウェアの実 page-flip タイムスタンプではない点は残課題とする（§19.9）。
+
+### 19.5 最小化・最大化・フルスクリーンの WM 操作と `set_minimized`
+
+- **`xdg_toplevel.set_minimized`**: C シム（`tl_set_minimized`）は `xds->minimized` フラグを立て（既に立っている場合は二重通知せず返る）、`ts_xdg_set_minimized_cb` で登録された Odin の `on_xdg_minimized_cb` を呼ぶ（WM が最小化後の配置・フォーカス移動を一元管理するため）。なお xdg-shell の `xdg_toplevel.state` には `MINIMIZED` に相当する configure state 定数が存在しないため、`configure` の states 配列には状態値を追加せず、サーバー内部の `xds->minimized` フラグと Odin の `Window_Item.is_minimized` で管理する。復帰時には `ts_xdg_clear_minimized_flag` で `xds->minimized` をクリアする。
+- **最小化の内部状態と配置・描画・入力の隔離**: Odin の `minimize_window` は対象 `Window_Item` に `is_minimized = true`・`min_seq`（最小化の順番を表す単調増加カウンタ）を付け、`wm.tree_remove` でコンテナツリーからその葉を除去する（兄弟ブランチが畳まれ、残りの窓が空いた領域に再配置される）。同時に対象窓がフォーカス中だった場合は残りの可視・非最小化窓の先頭へフォーカスを移す。リサイズ中に自分が最小化された場合は `end_interactive_resize` を呼ぶ。
+- **最小化の扱い（配置・描画・入力）**: 最小化中の窓はタイルツリーの葉から外れ、画面レイアウトの対象外になる。加えて安全のため `compute_tiled_rects`・`apply_layout`・`mapped_ids_ordered`・`surface_visible_on_screen`・`ptr_hit_test`・各描画ループ（通常 4 パス・フルスクリーン層・overview 等）でも `is_minimized` をスキップするよう多層的にガードを入れ、最小化窓が画面に描かれずクリックもされないことを保証する。`on_surface_committed` での `wm.tree_insert` 再挿入やフォーカス処理でも最小化窓は復帰しない。
+- **復帰経路**: `Alt+U`（直近に最小化した窓 `min_seq` 最大のものを復帰）で `is_minimized = false` にし、`wm.tree_insert` で現在フォーカス中の窓の隣に葉として再挿入したうえでフォーカスを当てる。また最小化された窓へ外部から `activate`（`on_surface_activate_cb`）や新しい状態要求（`on_xdg_state_cb`）が来た場合も最小化を解除する。
+- **WM ショートカットの追加**（`src/wm/wm_state.odin` のアクションと `main.odin` の `handle_wm_action`）:
+  - `Alt+F` → フォーカス中窓のフルスクリーン切替（`toggle_focused_fullscreen`: 通常時は `ts_xdg_set_toplevel_bounds_state` 経由または `xdg_toplevel` の状態変更関数で `fullscreen` を立てて `FULLSCREEN` configure を送り、解除時はタイル配置に戻す）。
+  - `Alt+X` → 最大化切替（`toggle_focused_maximize`: `maximized` をトグルし、`XKB_KEY_x_upper`（`0x0058`）も修飾キー判定に対応させて CapsLock 下でも動作させる）。
+  - `Alt+Z` → フォーカス中窓の最小化（`minimize_window`）。`Alt+U` → 最小化復帰（`restore_last_minimized`）。
+  - いずれの状態変更でもクライアントの `set_maximized`／`set_fullscreen` 要求と同様に `ts_xdg_set_toplevel_bounds_state` で C シム側の `xds->maximized/fullscreen` フラグを同期し、`last_cfg_w/h` をリセットして `apply_layout()` から `ts_xdg_send_toplevel_configure`（排他的な `MAXIMIZED`／`FULLSCREEN`／`TILED_*` states とサイズ）を発行する。フルスクリーン進入時は即座に全画面へ収まるようバネを 8 ステップ前進させる（`toggle_focused_fullscreen` 内の `step_springs(0.25)`）。
+
+### 19.6 インタラクティブリサイズ（`xdg_toplevel.resize` と `Alt`＋右ドラッグ）
+
+- **開始トリガー（2 経路）**:
+  1. クライアントからの `xdg_toplevel.resize(seat, serial, edges)` リクエスト: `xdg_shim.c` の `tl_resize` が `on_toplevel_resize_edge` フックへ `(surface_id, edges)` を転送し、Odin の `start_interactive_resize(sid, edges, ptr_x, ptr_y)` を呼ぶ。
+  2. コンポジターのマウス操作: `Alt`（設定の `modifier.key`）を押したまま右ボタン（`0x111`）を押すと、ヒットした窓を対象に `start_interactive_resize` を開始する。
+- **セッション状態と計算（`src/wm/interactive_resize.odin`）**: `App` に `rs_active`・`rs_surface_id`・`rs_edges`・`rs_start_ptr_x/y`・`rs_start_w/h`・`rs_target_w/h` を保持し、開始時に現在の論理幅高を `start_w/h` に記録する。`edges` の下位 4 ビットが 0（`edges` 指定なし）の場合は `BOTTOM | RIGHT`（8|2=10）をデフォルトとする。また最大化中の窓に対してリサイズが始まった場合は先に最大化を解除して通常タイルへ戻してから開始する。ドラッグ中の移動量 `(dx, dy)` に対し、純粋関数 `resize_target_from_drag` が `edges`（`TOP=1, BOTTOM=2, LEFT=4, RIGHT=8` のビットマスク）に応じて `dx/dy` を加減し、`min_w/min_h`（0 は無制約）と `max_w/max_h` でクランプした目標サイズ `(target_w, target_h)` を返す。これも `src/wm/interactive_resize_test.odin` で各エッジ方向・左右反転・min/max クランプ・負サイズガードを単体テストしている。
+- **タイル配置への反映**: tessera はタイル型のため、フローティング座標の直接変更ではなく**スプリット比率の更新**に写像する。
+  - `Master_Stack` レイアウトでは、ドラッグによる目標幅から `master_ratio = clamp(target_w / 作業領域幅, 0.15, 0.85)` を更新してマスター領域の幅を変える。
+  - `BSP` レイアウトでは `tree_apply_focused_target_size(tree, focused_id, target_w, target_h, area)` が、フォーカス中の葉から祖先ブランチをたどって最初に見つかる Horizontal ブランチと Vertical ブランチについて、`tree_branch_rect` で現在のブランチ矩形を求め、目標幅高に合うよう `node.ratio`（左右・上下どちらの子かを見て `target / total` または `(total - target) / total`）を更新する。葉の側（left/right）を考慮するため、左側の葉を右エッジで広げた場合は ratio が増え、右側の葉を左エッジで広げた場合も意図どおり縮む。
+  - 目標が更新されるたびに `set_spring_targets_for_all`／`apply_layout` を呼ぶため、隣接窓が即座に滑らかに追従する。
+- **終了**: マウスの右ボタン解放（`button == 0x111 && state == 0`）または `Esc` キーで `rs_active = false` にしてセッションを終了する。クライアントからの `xdg_toplevel.resize` で開始した場合もボタン解放で終了するよう状態を持つ。
+
+### 19.7 ビルド・著作権表記の変更（M10）
+
+- `build.sh`: `protocols/viewporter.xml` の存在チェックと `wayland-scanner`（server-header / private-code / client-header）によるコード生成、生成 C を `viewporter-protocol` オブジェクトとして `libshim.a` に追加、`c_shim/viewporter_shim.c` のコンパイル追加、`tests/m10_client.c` を `build/m10_client` へリンク（`viewporter` と `presentation-time` の両方の client protocol オブジェクトをリンク）するブロックを追加した。
+- `THIRD_PARTY_NOTICES`: `protocols/viewporter.xml` の著作権表示・MIT ライセンス項目を追記した。
+
+### 19.8 M10 の検証結果
+
+- **単体テスト（4 パッケージすべて rc=0・PASS、計 42 件）**: `src/wm`（18 件、インタラクティブリサイズのエッジ方向別ターゲット計算・min/max クランプ・`Alt+X` 大文字 `X` のキー判定・最小化を含む WM 状態機械を含む）・`src/scene`（16 件、`output_scale_plan` の代表値と `crop_uv_rect` の UV 変換・`y_invert` 組合せを含む）・`src/config`（6 件、`[display] scale` の読み込みと 1.0 未満／4.0 超の拒否を含む）・`src/anim`（2 件）。
+- **M10 統合テスト（`./build/tessera --socket ts-m10 --m10-test`、終了コード 0・`[self-test] PASS`）**: `tests/m10_client.c` を `pres`・`vp`・`frac`・`win`・エラー検証用 5 モード（`vp-dup`・`vp-badval`・`vp-badsize`・`vp-oob`・`vp-nosurf`）で段階的に起動して以下を確認した。
+  - **`wp_presentation` 120 Hz**: `ts_server_set_refresh_mhz(..., 120000)` 設定下で `wl_output` の mode refresh が `120000` mHz を広告し、`presented` の `refresh_ns` が `8333333` であること（`presented=1 discarded=0`）を確認した。
+  - **`wp_viewporter` クロップと no-attach commit**: 4 象限を赤（TL）・緑（TR）・青（BL）・黄（BR）に塗った 200×200 バッファを Stage 0（viewport 無効状態または未クロップ）で表示し、4 点のピクセル値（`red=(216,30,30)`・`green=(30,184,40)`・`blue=(30,50,216)`・`yellow=(230,200,24)`）が一致することと `/tmp/m10_1_vp_full.ppm` の目視で 4 象限を確認した。Stage 1 で `set_source(100*256, 0, 100*256, 100*256)` + `set_destination(120, 80)` を設定すると論理サイズが `120x80` になり、確定 UV が `(0.500,0.000)-(1.000,0.500)`（右上象限）となること、レイアウト内の 4 サンプリング点がすべて緑（右上象限のみが切り出されていること）を確認し `/tmp/m10_2_vp_crop.ppm` を保存・目視した。続く Stage 2 で attach なしに `set_destination(160, 90)` だけを commit してもクロップ内容が維持される（`/tmp/m10_3_vp_noattach.ppm`）ことを検証した。ここが §19.2 の `content_present`／`base_buf_w/h` 導入の契機となった。
+  - **`[display] scale` ライブリロードと `fractional_scale`**: `frac` クライアントは初期 `preferred_scale=120` を受け取り、設定ファイルを `scale = 1.5` に書き換えて `SIGHUP` で再読込すると `preferred_scale=180` が、`scale = 1.25` へ書き換えると `preferred_scale=150` が再送されること、および `wl_output` の `scale`・`mode` が scale=1 時 `1`・`1280x720` → scale=2 時 `2`・`2560x1440` へ更新されること（`M10_FRAC_UPDATES_OK count=3`）を確認した。
+  - **最小化・復帰・最大化・リサイズ**: `win` クライアント（`Alt` キー状態とは独立の確実なショートカット検証を兼ねてショートカットも送信）の `xdg_toplevel.set_minimized` で `is_minimized=true`・タイルツリーからの葉除外・フォーカス移動が起き、`Alt+U` でツリーへ復帰することを確認した。`Alt+X` で `MAXIMIZED` が設定され作業領域サイズ `1280x720` の configure が届くこと（`/tmp/m10_4_minimized.ppm` は最小化中で背景のみ・`/tmp/m10_6_fullscreen.ppm` はフルスクリーンの青面になることを目視確認）、`xdg_toplevel.resize` 要求によるインタラクティブリサイズでセッションが開始して `master_ratio` が `0.580` から `0.674` へ変わりボタン解放で終了すること、および `Alt`＋右ドラッグの開始・移動・解放終了が機能することを検証した。
+  - **プロトコルエラー 5 種**: `vp-dup`（`viewport_exists` = `0`・iface `wp_viewporter`）、`vp-badval`（`50.5` ピクセルや負値などの `bad_value` = `0`・iface `wp_viewport`）、`vp-badsize`（destination 未設定で小数の source 高・幅 → `bad_size` = `1`・iface `wp_viewport`）、`vp-oob`（source 右下がバッファを超過 → `out_of_buffer` = `2`・iface `wp_viewport`）、`vp-nosurf`（破棄済み surface に対する viewport 操作 → `no_surface` = `3`・iface `wp_viewport`）がすべて期待どおりのエラーコードとインターフェース名で切断されたことを `wl_display_get_protocol_error` で確認した。
+- **回帰テスト（10 本すべて PASS・終了コード 0）**: `--m9-test`（M10 の viewport 併用 fractional 描画経路に更新した `m9_client scale` 含む）・`--m8-test`・`--m7-test`・`--self-test --spawn-foot`・`--m3-test --config /tmp/tessera-m3-test.toml`・`--m3b-test`・`--m3b-test --fcitx`（実 fcitx5+mozc）・`--m5-test`・`--m6-test`・`--m10-test` がすべて PASS した。テストクライアントからのプロトコルエラー切断時に Wayland サーバーが標準出力へ出す `error in client communication (pid ...)` はエラーケース検証の期待されるログであり、テスト失敗ではない。
+
+### 19.9 M10 の制約・残課題
+
+- **単一出力モデル・スケール切替の即時性**: `wl_output` は 1 つ（単一モニター／単一ネスト窓）で、`[display] scale` はその出力に一律に適用される。per-output の `preferred_frac_120` やモニター間のドラッグ移動時の自動切替は未実装。`output_scale_plan` は `scale` 小数部をそのまま `wl_output.scale` の小数にできないため、整数スケールのみを参照する古いクライアントでは `ceil(scale)` が整数広告される（その場合は整数 2x バッファをテクスチャ化して論理サイズへ縮小表示するため文字は滑らかになる）。
+- **`presented` の時刻精度**: `refresh_ns` は `output_refresh_mhz` から算出されるようになったが、`presented` の `sec/nsec` はフレーム完了処理（`wl_surface.frame` 完了と同じタイミング）での `CLOCK_MONOTONIC` 取得値であり、実際の scanout／page-flip ハードウェアタイムスタンプではない。ネスト時の親 Wayland への同期や VRR のフレーム間隔計測も未対応。
+- **タイル型インタラクティブリサイズの写像限界**: ドラッグは浮動窓のような自由な矩形変更ではなく、最寄りのスプリット比率（`Master_Stack` では `master_ratio`、BSP では最寄りの H／V ブランチ）へ写像するため、同じリサイズでも複雑な分割構造や左／上エッジを選んだ場合は影響する葉の位置が直感とずれることがある。また `xdg_toplevel.move`（インタラクティブ移動）は未実装で、タイル型では現状 no-op のままとしている。
+- **最小化のタスクバー／ラン状表示**: 最小化した窓はタイルツリーから外れて復帰は `Alt+U`（または activation／状態要求）のみで、最小化アイコンやタスクバー上のラベル描画はコンポジターにはない（外部パネルは `xdg_toplevel` の標準イベントで最小化状態を追う設計だが、`wp_wayland` 標準のタスクバー列挙プロトコル自体は範囲外）。
+- **実機 TTY／実モニター検証**: 本マイルストーンの検証はすべて WSLg nested（`LIBGL_ALWAYS_SOFTWARE=1`）で行っており、実機 KMS の 120Hz モード切替・リフレッシュ周期計測・4K パネル上での `wp_viewporter` クロップ表示品質は未検証である。

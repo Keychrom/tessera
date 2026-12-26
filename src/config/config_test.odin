@@ -83,3 +83,18 @@ test_reload_sequence_simulation :: proc(t: ^testing.T) {
     if ok3 do active = next3
     testing.expect(t, active.gap == 20 && active.border_width == 5, "fixed reload applied")
 }
+
+@(test)
+test_display_scale_parse_and_bounds :: proc(t: ^testing.T) {
+    cfg := default_config()
+    testing.expect(t, cfg.display_scale == 1.0, "default display scale is 1.0")
+    err: Parse_Error
+    p, ok := parse_text("[display]\nscale = 1.5\n", &err)
+    testing.expect(t, ok && p.display_scale == 1.5, "fractional 1.5 display scale parses")
+    cases := [2]string{"[display]\nscale = 0.5\n", "[display]\nscale = 5\n"}
+    for bad in cases {
+        _, ok2 := parse_text(bad, &err)
+        testing.expect(t, !ok2, "out-of-range display scale rejected")
+        testing.expect(t, err.line == 2, "line 2 reported")
+    }
+}

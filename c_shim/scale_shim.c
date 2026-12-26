@@ -2,8 +2,8 @@
  *
  * preferred_scale is the numerator of a fraction with denominator 120 (120 = 1.0x).
  * Surfaces using fractional scale leave wl_surface.buffer_scale at 1 and attach a
- * buffer sized logical * preferred_scale / 120; surface_handle_attach derives the
- * logical size from frac_scale_120 while use_fractional_scale is set.
+ * buffer sized logical * preferred_scale / 120 and sets wp_viewport destination
+ * to the logical size (buffer_scale stays 1).
  */
 #define _GNU_SOURCE 1
 #include "shim_internal.h"
@@ -79,6 +79,19 @@ static void frac_mgr_bind(struct wl_client *client, void *data, uint32_t version
     uint32_t v = version > 1 ? 1 : version;
     struct wl_resource *r = wl_resource_create(client, &wp_fractional_scale_manager_v1_interface, v, id);
     if (r) wl_resource_set_implementation(r, &frac_mgr_impl, data, NULL);
+}
+
+void ts_scale_broadcast_preferred(ts_server *s, uint32_t frac120) {
+    if (!s) return;
+    uint32_t pref = frac120 > 0 ? frac120 : 120;
+    ts_surface_ctx *sc;
+    wl_list_for_each(sc, &s->surfaces, link) {
+        if (sc->frac_scale_res) {
+            sc->frac_scale_120 = pref;
+            wp_fractional_scale_v1_send_preferred_scale(sc->frac_scale_res, pref);
+        }
+    }
+    ts_server_flush_clients(s);
 }
 
 int ts_scale_init(ts_server *s) {

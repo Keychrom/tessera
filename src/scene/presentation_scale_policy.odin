@@ -99,3 +99,37 @@ toplevel_draw_tier :: proc(is_maximized, is_fullscreen, focused: bool) -> int {
     if is_maximized do return focused ? 3 : 1
     return focused ? 2 : 0
 }
+
+Output_Scale_Plan :: struct {
+    wl_scale:           i32,  // wl_output.scale (ceil of fractional scale; legacy clients render at integer scale)
+    preferred_frac_120: u32,  // wp_fractional_scale_v1 preferred_scale (scale * 120)
+}
+
+// output_scale_plan maps a configured display scale (1.0..4.0) to wl_output and fractional_scale hints.
+output_scale_plan :: proc(scale: f32) -> Output_Scale_Plan {
+    s := scale
+    if !(s >= 1.0) do s = 1.0
+    if s > 4.0 do s = 4.0
+    s_milli := int(s * 1000.0 + 0.5)
+    wl_s := i32((s_milli + 999) / 1000)
+    if wl_s < 1 do wl_s = 1
+    if wl_s > 4 do wl_s = 4
+    f120 := u32((s_milli * 120 + 500) / 1000)
+    if f120 < 120 do f120 = 120
+    if f120 > 480 do f120 = 480
+    return Output_Scale_Plan{wl_scale = wl_s, preferred_frac_120 = f120}
+}
+
+refresh_ns_from_mhz :: proc(mhz: u32) -> u64 {
+    if mhz == 0 do return 16666667
+    return (u64(1000000000000) + u64(mhz) / 2) / u64(mhz)
+}
+
+// next_refresh_estimate_ns smooths measured frame-to-frame intervals (in ms) for
+// wp_presentation_feedback.presented refresh_ns; rejects outlier stalls (10..200 Hz range).
+next_refresh_estimate_ns :: proc(prev_ns: u64, dt_ms: f32) -> u64 {
+    base := prev_ns > 0 ? prev_ns : u64(16666667)
+    if dt_ms < 5.0 || dt_ms > 100.0 do return base
+    sample := u64(dt_ms * 1000000.0 + 0.5)
+    return (base * 3 + sample) / 4
+}

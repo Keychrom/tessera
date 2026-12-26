@@ -68,3 +68,30 @@ test_toplevel_bounds_and_tiers :: proc(t: ^testing.T) {
     testing.expect_value(t, toplevel_draw_tier(true, false, true), 3)
     testing.expect_value(t, toplevel_draw_tier(true, true, false), 4)
 }
+
+@(test)
+test_output_scale_plan_and_crop_uv :: proc(t: ^testing.T) {
+    p1 := output_scale_plan(1.0)
+    testing.expect(t, p1.wl_scale == 1 && p1.preferred_frac_120 == 120)
+    p15 := output_scale_plan(1.5)
+    testing.expect(t, p15.wl_scale == 2 && p15.preferred_frac_120 == 180)
+    p2 := output_scale_plan(2.0)
+    testing.expect(t, p2.wl_scale == 2 && p2.preferred_frac_120 == 240)
+    p125 := output_scale_plan(1.25)
+    testing.expect(t, p125.wl_scale == 2 && p125.preferred_frac_120 == 150)
+
+    testing.expect_value(t, refresh_ns_from_mhz(60000), u64(16666667))
+    testing.expect_value(t, refresh_ns_from_mhz(120000), u64(8333333))
+    testing.expect_value(t, refresh_ns_from_mhz(144000), u64(6944444))
+    testing.expect_value(t, refresh_ns_from_mhz(0), u64(16666667))
+
+    prev := u64(16666667)
+    nxt := next_refresh_estimate_ns(prev, 8.0)
+    testing.expect(t, nxt < prev && nxt > u64(8000000), "EMA moves toward 120Hz sample")
+    testing.expect_value(t, next_refresh_estimate_ns(prev, 500.0), prev)
+
+    u1, v1, u2, v2 := crop_uv_rect(false, 0.25, 0.1, 0.75, 0.9)
+    testing.expect(t, u1 == 0.25 && v1 == 0.1 && u2 == 0.75 && v2 == 0.9)
+    u1, v1, u2, v2 = crop_uv_rect(true, 0.25, 0.1, 0.75, 0.9)
+    testing.expect(t, v1 > 0.89 && v1 < 0.91 && v2 > 0.09 && v2 < 0.11 && u1 == 0.25 && u2 == 0.75, "y-inverted crop UV maps v0/v1 to 1-v0/1-v1")
+}

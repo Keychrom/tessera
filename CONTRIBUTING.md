@@ -79,6 +79,7 @@ Milestone self-tests run inside the compositor process via `--m*-test` flags, sp
 ./build/tessera --socket ts-m7     --m7-test
 ./build/tessera --socket ts-m8     --m8-test
 ./build/tessera --socket ts-m9     --m9-test
+./build/tessera --socket ts-m10    --m10-test
 ```
 
 Practical notes:

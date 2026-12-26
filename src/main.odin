@@ -67,6 +67,10 @@ Window_Item :: struct {
     is_maximized:  bool,
     is_fullscreen: bool,
     min_w, min_h, max_w, max_h: i32,
+
+    // M10: minimized (hidden from layout, drawing and hit-test until restored)
+    is_minimized: bool,
+    min_seq:      u64,
 }
 
 App :: struct {
@@ -131,6 +135,17 @@ App :: struct {
     m7_test:        bool,
     m8_test:        bool,
     m9_test:        bool,
+    m10_test:       bool,
+    last_applied_scale: f32,
+    // M10: interactive pointer resize session
+    rs_active:       bool,
+    rs_surface_id:   u64,
+    rs_edges:        u32,
+    rs_start_x:      i32,
+    rs_start_y:      i32,
+    rs_orig_w:       i32,
+    rs_orig_h:       i32,
+    rs_master_ratio: f32,
     session_locked: bool,
     lock_focus_id:  u64,
     saved_focus_before_lock: u64,
@@ -224,7 +239,7 @@ compute_tiled_rects :: proc(out_ids: []u64, out_rects: []wm.Rect) -> int {
         n := 0
         for i in 0..<app.win_count {
             if n >= len(out_ids) || n >= len(out_rects) do break
-            if wm.window_mapped(app.windows[i].record) {
+            if wm.window_mapped(app.windows[i].record) && !app.windows[i].is_minimized {
                 out_ids[n] = app.windows[i].id
                 n += 1
             }
@@ -298,7 +313,8 @@ apply_layout :: proc() {
     rects: [64]wm.Rect
     n := compute_tiled_rects(ids[:], rects[:])
     if n == 0 do return
-    if app.focused_id == 0 || find_item(app.focused_id) == nil || !wm.window_mapped(find_item(app.focused_id).record) {
+    fw := find_item(app.focused_id)
+    if app.focused_id == 0 || fw == nil || !wm.window_mapped(fw.record) || fw.is_minimized {
         focus_window(ids[0])
     }
     set_spring_targets_for_all()
@@ -509,7 +525,7 @@ on_surface_committed :: proc "c" (user: rawptr, surface_id: u64, width: i32, hei
         } else if w.record.state == .Configuring || w.record.state == .Toplevel_Role {
             w.record.state = .Mapped
             w.record.mapped = true
-            wm.tree_insert(&app.tree, surface_id, app.focused_id, .Horizontal)
+            if !w.is_minimized do wm.tree_insert(&app.tree, surface_id, app.focused_id, .Horizontal)
             fmt.printf("[tessera] surface mapped: id=%d (%dx%d)\n", surface_id, width, height)
             apply_layout()
         }
@@ -546,7 +562,7 @@ on_surface_destroyed :: proc "c" (user: rawptr, surface_id: u64) {
         if app.focused_id == surface_id {
             next_id: u64 = 0
             for i in 0..<app.win_count {
-                if wm.window_mapped(app.windows[i].record) { next_id = app.windows[i].id; break }
+                if wm.window_mapped(app.windows[i].record) && !app.windows[i].is_minimized { next_id = app.windows[i].id; break }
             }
             focus_window(next_id)
         }
@@ -786,7 +802,7 @@ on_toplevel_text :: proc "c" (user: rawptr, surface_id: u64, text: cstring) {
 
 on_toplevel_resize_edge :: proc "c" (user: rawptr, surface_id: u64, edges: u32) {
     context = runtime.default_context()
-    fmt.printf("[tessera] client requested interactive resize (edges=%d), handled by tiling layout\n", edges)
+    start_interactive_resize(surface_id, edges, ptr_last_x, ptr_last_y)
 }
 
 on_popup_created :: proc "c" (user: rawptr, surface_id: u64, parent_id: u64, x: i32, y: i32, w: i32, h: i32) {
@@ -860,6 +876,11 @@ apply_cfg_to_app :: proc(c: config.Config) {
     app.master_ratio = c.master_ratio
     app.layout_kind = layout_kind_from_cfg(c.layout_style)
     apply_layout()
+    if app.server != nil {
+        plan := scene.output_scale_plan(c.display_scale)
+        app.last_applied_scale = c.display_scale
+        shim.ts_server_set_output_scale(app.server, plan.wl_scale, plan.preferred_frac_120)
+    }
     request_redraw()
 }
 
@@ -944,7 +965,7 @@ mapped_ids_ordered :: proc(out: []u64) -> int {
     n := 0
     for i in 0..<app.win_count {
         if n >= len(out) do break
-        if wm.window_mapped(app.windows[i].record) {
+        if wm.window_mapped(app.windows[i].record) && !app.windows[i].is_minimized {
             out[n] = app.windows[i].id
             n += 1
         }
@@ -973,6 +994,10 @@ nested_on_key :: proc "c" (user: rawptr, key: u32, state: u32, time_ms: u32, key
         app.session_locked = true
         // Route directly to the focused lock surface's keyboard, bypassing IME and WM bindings
         shim.ts_keyboard_send_key_direct(app.server, key, state, time_ms)
+        return
+    }
+    if is_press && app.rs_active && keysym == wm.XKB_KEY_ESCAPE {
+        end_interactive_resize()
         return
     }
     mod_down := app.alt_down || (app.cfg.mod_key == .Super && (app.super_down || mod_active(1)))
@@ -1157,6 +1182,14 @@ handle_wm_action :: proc(action: wm.Action_Kind) {
                 apply_layout()
             }
         }
+    case .Toggle_Fullscreen:
+        toggle_focused_fullscreen()
+    case .Toggle_Maximize:
+        toggle_focused_maximize()
+    case .Minimize_Focused:
+        if app.focused_id != 0 do minimize_window(app.focused_id)
+    case .Restore_Minimized:
+        restore_last_minimized()
     case .None:
     }
 }
@@ -1265,10 +1298,11 @@ draw_toplevel_item :: proc(w: ^Window_Item, r: ^render.Renderer, mbr, mbg, mbb, 
     bh := body_h + 2 * b * zoom_k
     render.draw_rect(r, app.out_w, app.out_h, bx, by, bw, bh, 1.0, true, br, bg, bb, 1.0, false, 0, 0, 1, 1)
 
+    cu1, cv1, cu2, cv2 := uv_rect_of(w)
     drawn_2pass := false
     if app.cfg.fx_enabled && w.tex_w > 0 && w.tex_h > 0 {
         if render.begin_surface_offscreen(r, w.id, w.tex_w, w.tex_h) {
-            render.draw_rect_tex(r, w.tex_w, w.tex_h, 0, 0, f32(w.tex_w), f32(w.tex_h), 1.0, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, v1_of(w.tex_vflip), 1.0, v2_of(w.tex_vflip), w.tex_id)
+            render.draw_rect_tex(r, w.tex_w, w.tex_h, 0, 0, f32(w.tex_w), f32(w.tex_h), 1.0, false, 0, 0, 0, 1, !w.is_xrgb, cu1, cv1, cu2, cv2, w.tex_id)
             draw_subsurfaces_mapped(w, 0, 0, f32(w.tex_w), f32(w.tex_h), w.tex_w, w.tex_h)
             render.end_surface_offscreen(r, app.out_w, app.out_h)
             render.blit_surface_fbo(r, app.out_w, app.out_h, w.id, body_x, body_y, body_w, body_h,
@@ -1280,7 +1314,7 @@ draw_toplevel_item :: proc(w: ^Window_Item, r: ^render.Renderer, mbr, mbg, mbb, 
         }
     }
     if !drawn_2pass {
-        render.draw_rect_tex(r, app.out_w, app.out_h, body_x, body_y, body_w, body_h, alpha, false, 0, 0, 0, 1, !w.is_xrgb, 0.0, v1_of(w.tex_vflip), 1.0, v2_of(w.tex_vflip), w.tex_id)
+        render.draw_rect_tex(r, app.out_w, app.out_h, body_x, body_y, body_w, body_h, alpha, false, 0, 0, 0, 1, !w.is_xrgb, cu1, cv1, cu2, cv2, w.tex_id)
         draw_subsurfaces_mapped(w, body_x, body_y, body_w, body_h, app.out_w, app.out_h)
         app.direct_draws_last_frame += 1
     }
@@ -1401,7 +1435,7 @@ root_surface_id :: proc(id: u64) -> u64 {
 }
 
 surface_visible_on_screen :: proc(w: ^Window_Item) -> bool {
-    if w == nil || !w.record.has_buffer do return false
+    if w == nil || !w.record.has_buffer || w.is_minimized do return false
     if w.is_subsurface {
         p := find_item(w.sub_parent_id)
         if p == nil do return false
@@ -1528,6 +1562,7 @@ ptr_hit_test :: proc(sx_in, sy_in: i32) -> u64 {
     for i := app.win_count - 1; i >= 0; i -= 1 {
         w := &app.windows[i]
         if !w.is_popup || w.record.state != .Popup || !w.record.has_buffer do continue
+        if pw := find_item(w.popup_parent); pw != nil && pw.is_minimized do continue
         r := window_screen_rect(w)
         if f32(wx) >= r.x && f32(wx) <= r.x + r.w && f32(wy) >= r.y && f32(wy) <= r.y + r.h {
             return w.id
@@ -1537,7 +1572,7 @@ ptr_hit_test :: proc(sx_in, sy_in: i32) -> u64 {
     best_fs: u64 = 0
     for i in 0..<app.win_count {
         w := &app.windows[i]
-        if !w.is_fullscreen || !wm.window_mapped(w.record) || w.is_popup do continue
+        if !w.is_fullscreen || w.is_minimized || !wm.window_mapped(w.record) || w.is_popup do continue
         r := window_screen_rect(w)
         if f32(sx_in) >= r.x && f32(sx_in) <= r.x + r.w && f32(sy_in) >= r.y && f32(sy_in) <= r.y + r.h {
             best_fs = w.id
@@ -1559,7 +1594,7 @@ ptr_hit_test :: proc(sx_in, sy_in: i32) -> u64 {
     best: u64 = 0
     for i in 0..<app.win_count {
         w := &app.windows[i]
-        if !wm.window_mapped(w.record) || w.is_popup do continue
+        if !wm.window_mapped(w.record) || w.is_minimized || w.is_popup do continue
         r := window_screen_rect(w)
         if f32(wx) >= r.x && f32(wx) <= r.x + r.w && f32(wy) >= r.y && f32(wy) <= r.y + r.h {
             if w.id == app.focused_id do return w.id
@@ -1578,6 +1613,10 @@ nested_on_ptr_motion :: proc "c" (user: rawptr, x: i32, y: i32, time_ms: u32) {
         app.session_locked = true
         lsid := find_lock_surface_id()
         shim.ts_pointer_send_motion(app.server, lsid, x, y, x, y, time_ms)
+        return
+    }
+    if app.rs_active {
+        update_interactive_resize(x, y)
         return
     }
     if app.mode == .Overview {
@@ -1612,6 +1651,33 @@ nested_on_ptr_button :: proc "c" (user: rawptr, button: u32, state: u32, time_ms
     if app.session_locked || shim.ts_session_lock_is_locked(app.server) != 0 {
         shim.ts_pointer_send_button(app.server, button, state, time_ms)
         return
+    }
+    if app.rs_active {
+        if state == 0 do end_interactive_resize()
+        return
+    }
+    if state == 1 && button == 0x111 && (app.alt_down || app.super_down) && app.mode == .Normal {
+        hit_rs := ptr_hit_test(ptr_last_x, ptr_last_y)
+        if hit_rs != 0 {
+            rid := root_surface_id(hit_rs)
+            if rw := find_item(rid); rw != nil && wm.window_mapped(rw.record) && !rw.is_popup {
+                r := window_screen_rect(rw)
+                edges: u32 = 0
+                if f32(ptr_last_x) < r.x + r.w * 0.5 {
+                    edges |= wm.RESIZE_EDGE_LEFT
+                } else {
+                    edges |= wm.RESIZE_EDGE_RIGHT
+                }
+                if f32(ptr_last_y) < r.y + r.h * 0.5 {
+                    edges |= wm.RESIZE_EDGE_TOP
+                } else {
+                    edges |= wm.RESIZE_EDGE_BOTTOM
+                }
+                focus_window(rid)
+                start_interactive_resize(rid, edges, ptr_last_x, ptr_last_y)
+                return
+            }
+        }
     }
     if app.mode == .Overview {
         if state == 1 && button == 0x110 {
@@ -1767,7 +1833,7 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
     for pass in 0..<4 {
         for k in 0..<app.win_count {
             w := &app.windows[k]
-            if !wm.window_mapped(w.record) || w.is_popup || w.is_fullscreen || !w.tex_uploaded || w.tex_id == 0 do continue
+            if !wm.window_mapped(w.record) || w.is_minimized || w.is_popup || w.is_fullscreen || !w.tex_uploaded || w.tex_id == 0 do continue
             focused := (w.id == app.focused_id)
             if scene.toplevel_draw_tier(w.is_maximized, false, focused) != pass do continue
             draw_toplevel_item(w, r, mbr, mbg, mbb, blur_px)
@@ -1786,7 +1852,7 @@ redraw_callback :: proc "c" (user: rawptr) -> c.int {
     // 1c) Fullscreen toplevels above tiled/maximized windows and layer TOP/OVERLAY surfaces
     for i in 0..<app.win_count {
         w := &app.windows[i]
-        if !w.is_fullscreen || !wm.window_mapped(w.record) || w.is_popup || !w.tex_uploaded || w.tex_id == 0 do continue
+        if !w.is_fullscreen || w.is_minimized || !wm.window_mapped(w.record) || w.is_popup || !w.tex_uploaded || w.tex_id == 0 do continue
         draw_toplevel_item(w, r, mbr, mbg, mbb, blur_px)
     }
 
@@ -2340,6 +2406,9 @@ on_surface_activate_cb :: proc "c" (user: rawptr, surface_id: u64) {
     _ = user
     w := find_item(surface_id)
     if w == nil || !w.is_toplevel || !w.record.mapped do return
+    if w.is_minimized {
+        restore_minimized_item(w, true)
+    }
     focus_window(surface_id)
     fmt.printf("[tessera] xdg_activation focused surface id=%d\n", surface_id)
     request_redraw()
@@ -2381,6 +2450,12 @@ draw_software_cursor :: proc() {
 
 // --- M9: xdg_toplevel state/size-hint callback ---
 
+on_xdg_minimized_cb :: proc "c" (user: rawptr, sid: u64) {
+    context = runtime.default_context()
+    _ = user
+    minimize_window(sid)
+}
+
 on_xdg_state_cb :: proc "c" (user: rawptr, sid: u64, maximized: c.int, fullscreen: c.int, min_w: i32, min_h: i32, max_w: i32, max_h: i32) {
     context = runtime.default_context()
     _ = user
@@ -2388,6 +2463,11 @@ on_xdg_state_cb :: proc "c" (user: rawptr, sid: u64, maximized: c.int, fullscree
     if w == nil do return
     nm := (maximized != 0)
     nf := (fullscreen != 0)
+    if (nm || nf) && w.is_minimized {
+        w.is_minimized = false
+        shim.ts_xdg_clear_minimized_flag(app.server, sid)
+        wm.tree_insert(&app.tree, sid, app.focused_id, .Horizontal)
+    }
     changed_bounds := (w.is_maximized != nm || w.is_fullscreen != nf)
     w.is_maximized = nm
     w.is_fullscreen = nf
@@ -2406,6 +2486,172 @@ on_xdg_state_cb :: proc "c" (user: rawptr, sid: u64, maximized: c.int, fullscree
         }
     }
     request_redraw()
+}
+
+
+
+// --- M10: minimize/restore, keyboard maximize/fullscreen, interactive resize, UV crop ---
+
+min_seq_counter: u64
+
+uv_rect_of :: proc(w: ^Window_Item) -> (u1, v1, u2, v2: f32) {
+    cu0, cv0, cu1, cv1: f32 = 0, 0, 1, 1
+    if app.server != nil && w != nil {
+        shim.ts_surface_get_crop_uv(app.server, w.id, &cu0, &cv0, &cu1, &cv1)
+    }
+    return scene.crop_uv_rect(w != nil && w.tex_vflip, cu0, cv0, cu1, cv1)
+}
+
+minimize_window :: proc(id: u64) {
+    w := find_item(id)
+    if w == nil || !w.is_toplevel || w.is_minimized || !w.record.mapped do return
+    w.is_minimized = true
+    min_seq_counter += 1
+    w.min_seq = min_seq_counter
+    wm.tree_remove(&app.tree, id)
+    if app.rs_active && app.rs_surface_id == id do end_interactive_resize()
+    if app.focused_id == id {
+        ids: [64]u64
+        rects: [64]wm.Rect
+        n := compute_tiled_rects(ids[:], rects[:])
+        next_id: u64 = 0
+        for i in 0..<n {
+            if cand := find_item(ids[i]); cand != nil && !cand.is_minimized && wm.window_mapped(cand.record) {
+                next_id = ids[i]
+                break
+            }
+        }
+        focus_window(next_id)
+    }
+    apply_layout()
+    fmt.printf("[tessera] minimized window id=%d\n", id)
+    request_redraw()
+}
+
+restore_minimized_item :: proc(w: ^Window_Item, focus_it: bool) {
+    if w == nil || !w.is_minimized do return
+    w.is_minimized = false
+    if app.server != nil do shim.ts_xdg_clear_minimized_flag(app.server, w.id)
+    wm.tree_insert(&app.tree, w.id, app.focused_id, .Horizontal)
+    w.last_cfg_w = -1
+    w.last_cfg_h = -1
+    if focus_it do focus_window(w.id)
+    apply_layout()
+    fmt.printf("[tessera] restored minimized window id=%d\n", w.id)
+    request_redraw()
+}
+
+restore_last_minimized :: proc() {
+    best: ^Window_Item = nil
+    for i in 0..<app.win_count {
+        w := &app.windows[i]
+        if w.is_minimized && (best == nil || w.min_seq > best.min_seq) do best = w
+    }
+    if best != nil {
+        restore_minimized_item(best, true)
+    } else {
+        fmt.println("[tessera] restore-minimized: no minimized windows")
+    }
+}
+
+toggle_focused_fullscreen :: proc() {
+    w := find_item(app.focused_id)
+    if w == nil || !w.is_toplevel || w.is_minimized || !wm.window_mapped(w.record) do return
+    nf := !w.is_fullscreen
+    w.is_fullscreen = nf
+    if nf do w.is_maximized = false
+    shim.ts_xdg_set_toplevel_bounds_state(app.server, w.id, w.is_maximized ? 1 : 0, nf ? 1 : 0)
+    w.last_cfg_w = -1
+    w.last_cfg_h = -1
+    apply_layout()
+    if nf {
+        for i in 0..<8 { _ = step_springs(0.25) }
+    }
+    fmt.printf("[tessera] toggle fullscreen id=%d -> %v\n", w.id, nf)
+    request_redraw()
+}
+
+toggle_focused_maximize :: proc() {
+    w := find_item(app.focused_id)
+    if w == nil || !w.is_toplevel || w.is_minimized || !wm.window_mapped(w.record) do return
+    nm := !w.is_maximized
+    w.is_maximized = nm
+    w.is_fullscreen = false
+    shim.ts_xdg_set_toplevel_bounds_state(app.server, w.id, nm ? 1 : 0, 0)
+    w.last_cfg_w = -1
+    w.last_cfg_h = -1
+    apply_layout()
+    fmt.printf("[tessera] toggle maximize id=%d -> %v\n", w.id, nm)
+    request_redraw()
+}
+
+start_interactive_resize :: proc(id: u64, edges: u32, sx, sy: i32) {
+    w := find_item(id)
+    if w == nil || !w.is_toplevel || w.is_minimized || !wm.window_mapped(w.record) do return
+    if app.session_locked || w.is_fullscreen || app.mode == .Overview do return
+    if w.is_maximized {
+        w.is_maximized = false
+        shim.ts_xdg_set_toplevel_bounds_state(app.server, w.id, 0, 0)
+        w.last_cfg_w = -1
+        w.last_cfg_h = -1
+        apply_layout()
+    }
+    m := edges & 0xF
+    if m == 0 do m = wm.RESIZE_EDGE_BOTTOM | wm.RESIZE_EDGE_RIGHT
+    focus_window(id)
+    ow, oh := w.record.width, w.record.height
+    if w.spring_init && w.spring_w.target > 1 do ow = i32(w.spring_w.target + 0.5)
+    if w.spring_init && w.spring_h.target > 1 do oh = i32(w.spring_h.target + 0.5)
+    app.rs_active = true
+    app.rs_surface_id = id
+    app.rs_edges = m
+    app.rs_start_x = sx
+    app.rs_start_y = sy
+    app.rs_orig_w = ow
+    app.rs_orig_h = oh
+    app.rs_master_ratio = app.master_ratio
+    app.mode = .Normal
+    fmt.printf("[tessera] interactive resize start: id=%d edges=%d from=(%d,%d) orig=%dx%d\n", id, m, sx, sy, ow, oh)
+    request_redraw()
+}
+
+update_interactive_resize :: proc(x, y: i32) {
+    if !app.rs_active do return
+    w := find_item(app.rs_surface_id)
+    if w == nil {
+        end_interactive_resize()
+        return
+    }
+    wx, wy := scene.screen_to_world_pt(app.cam, f32(x), f32(y))
+    dx := i32(wx + 0.5) - app.rs_start_x
+    dy := i32(wy + 0.5) - app.rs_start_y
+    if app.layout_kind == .Master_Stack {
+        if (app.rs_edges & (wm.RESIZE_EDGE_LEFT | wm.RESIZE_EDGE_RIGHT)) != 0 {
+            area_w := layout_usable_area().rect.w
+            if area_w < 1 do area_w = 1
+            r := app.rs_master_ratio + f32(dx) / area_w
+            if r < 0.15 do r = 0.15
+            if r > 0.85 do r = 0.85
+            app.master_ratio = r
+            apply_layout()
+        }
+        return
+    }
+    tw, th := wm.resize_target_from_drag(app.rs_orig_w, app.rs_orig_h, dx, dy, app.rs_edges,
+                                         w.min_w, w.min_h, w.max_w, w.max_h)
+    if app.layout_kind == .BSP {
+        if wm.tree_apply_focused_target_size(&app.tree, w.id, tw, th, layout_usable_area()) {
+            apply_layout()
+        }
+    }
+    request_redraw()
+}
+
+end_interactive_resize :: proc() {
+    if !app.rs_active do return
+    fmt.printf("[tessera] interactive resize end: id=%d master_ratio=%.3f\n", app.rs_surface_id, app.master_ratio)
+    app.rs_active = false
+    apply_layout()
 }
 
 // --- M8: session lock & DND compositor callbacks ---
@@ -2779,6 +3025,548 @@ m8_self_test_cb :: proc "c" (data: rawptr) -> c.int {
             return 1
         }
         request_redraw()
+        return 0
+    }
+    return 0
+}
+
+
+// --- M10 self-test orchestrator ---
+
+m10_ticks := 0
+m10_stage := 0
+m10_stage_tick := 0
+m10_sub := 0
+m10_retries := 0
+m10_vp_id: u64 = 0
+m10_win_id: u64 = 0
+m10_wx, m10_wy, m10_ww, m10_wh: f32 = 0, 0, 0, 0
+m10_rs_orig_master: f32 = 0
+
+m10_fail :: proc(msg: string) {
+    fmt.eprintf("[m10-test] FAIL: %s\n", msg)
+    app.self_test_failed = true
+    shim.ts_server_stop(app.server)
+}
+
+m10_spawn :: proc(mode, tag: string) {
+    bin := find_test_binary("m10_client")
+    if bin == "" {
+        m10_fail("m10_client binary not found")
+        return
+    }
+    log_path := fmt.tprintf("/tmp/tessera-m10-%s.log", tag)
+    os.remove(log_path)
+    cmd_str := fmt.tprintf(`"%s" "%s" > "%s" 2>&1`, bin, mode, log_path)
+    cmd_c := strings.clone_to_cstring(cmd_str, context.temp_allocator)
+    pid := shim.ts_spawn_command(cstring(&app.socket_name[0]), cmd_c)
+    fmt.printf("[m10-test] spawned m10_client %s pid=%d log=%s\n", mode, pid, log_path)
+}
+
+m10_read_log :: proc(tag: string) -> string {
+    p := fmt.tprintf("/tmp/tessera-m10-%s.log", tag)
+    data, err := os.read_entire_file(p, context.temp_allocator)
+    if err != nil do return ""
+    return string(data)
+}
+
+m10_find_vp :: proc() -> ^Window_Item {
+    for i in 0..<app.win_count {
+        w := &app.windows[i]
+        if w.is_cursor || w.is_lock || w.is_dnd_icon || w.is_popup || w.is_ime_popup || w.is_layer || w.is_subsurface do continue
+        if w.record.mapped && w.record.has_buffer do return w
+    }
+    return nil
+}
+
+m10_green_at :: proc(name: string, fx, fy: f32) -> (bool, u8, u8, u8) {
+    r, g, b, ok := m7_ppm_pixel(name, i32(m10_wx + fx * m10_ww + 0.5), i32(m10_wy + fy * m10_wh + 0.5))
+    return ok && r < 90 && g > 130 && b < 90, r, g, b
+}
+
+m10_pixel_state_ok :: proc(name: string, is_green_crop: bool) -> bool {
+    if is_green_crop {
+        pts := [4][2]f32{{0.2, 0.2}, {0.8, 0.2}, {0.2, 0.8}, {0.8, 0.8}}
+        for p in pts {
+            ok, _, _, _ := m10_green_at(name, p[0], p[1])
+            if !ok do return false
+        }
+        return true
+    }
+    // Full quadrant buffer: TL red, TR green, BL blue, BR yellow
+    tr, tg, tb, tok := m7_ppm_pixel(name, i32(m10_wx + 0.2*m10_ww), i32(m10_wy + 0.2*m10_wh))
+    gr, gg, gb, gok := m7_ppm_pixel(name, i32(m10_wx + 0.8*m10_ww), i32(m10_wy + 0.2*m10_wh))
+    br, bg, bb, bok := m7_ppm_pixel(name, i32(m10_wx + 0.2*m10_ww), i32(m10_wy + 0.8*m10_wh))
+    yr, yg, yb, yok := m7_ppm_pixel(name, i32(m10_wx + 0.8*m10_ww), i32(m10_wy + 0.8*m10_wh))
+    red_ok := tok && tr > 160 && tg < 90 && tb < 90
+    grn_ok := gok && gr < 90 && gg > 130 && gb < 90
+    blu_ok := bok && bb > 150 && br < 90
+    yel_ok := yok && yr > 170 && yg > 140 && yb < 90
+    fmt.printf("[m10-test] quadrant pixels red=(%d,%d,%d) green=(%d,%d,%d) blue=(%d,%d,%d) yellow=(%d,%d,%d)\n",
+        tr, tg, tb, gr, gg, gb, br, bg, bb, yr, yg, yb)
+    return red_ok && grn_ok && blu_ok && yel_ok
+}
+
+m10_self_test_cb :: proc "c" (data: rawptr) -> c.int {
+    context = runtime.default_context()
+    _ = data
+    m10_ticks += 1
+    t := m10_ticks
+    request_redraw()
+
+    if t > 600 {
+        m10_fail(fmt.tprintf("global timeout at stage=%d sub=%d", m10_stage, m10_sub))
+        return 1
+    }
+
+    switch m10_stage {
+    case 0:
+        app.cfg.anim_enabled = false
+        app.cfg.fx_enabled = false
+        app.layout_kind = .Master_Stack
+        app.master_ratio = 0.58
+        apply_layout()
+        for i in 0..<8 { _ = step_springs(0.25) }
+        shim.ts_server_set_refresh_mhz(app.server, 120000)
+        m10_spawn("pres", "pres")
+        m10_stage = 1
+        m10_stage_tick = t
+        return 0
+
+    case 1:
+        // Presentation refresh_ns from [display] refresh (120 Hz -> 8333333 ns)
+        plog := m10_read_log("pres")
+        if strings.contains(plog, "M10_PRES_RESULT presented=1 discarded=0 refresh=8333333") {
+            fmt.printf("[m10-test] wp_presentation refresh_ns at 120Hz verified: %s\n", strings.trim_space(plog))
+            m10_spawn("vp", "vp")
+            m10_stage = 2
+            m10_stage_tick = t
+            return 0
+        }
+        if t - m10_stage_tick > 60 {
+            m10_fail(fmt.tprintf("pres 120Hz refresh_ns check timed out: %s", plog))
+            return 1
+        }
+        return 0
+
+    case 2:
+        // Stage 0 of vp client: 200x200 logical uncropped quadrant buffer
+        w := m10_find_vp()
+        vplog := m10_read_log("vp")
+        if w != nil && w.tex_uploaded && w.tex_w == 200 && w.tex_h == 200 &&
+           w.record.width == 200 && w.record.height == 200 && strings.contains(vplog, "M10_VP_STAGE0_FULL") {
+            m10_vp_id = w.id
+            for i in 0..<8 { _ = step_springs(0.25) }
+            r := m9_snap_and_rect(w)
+            m10_wx, m10_wy, m10_ww, m10_wh = r.x, r.y, r.w, r.h
+            m7_request_shot("m10_1_vp_full.ppm")
+            m10_stage = 3
+            m10_stage_tick = t
+            return 0
+        }
+        if t - m10_stage_tick > 100 {
+            lw, lh, tw, th := 0, 0, 0, 0
+            if w != nil { lw = int(w.record.width); lh = int(w.record.height); tw = int(w.tex_w); th = int(w.tex_h) }
+            m10_fail(fmt.tprintf("vp stage0 200x200 window not mapped: lw=%d lh=%d tex=%dx%d log=%s", lw, lh, tw, th, vplog))
+            return 1
+        }
+        return 0
+
+    case 3:
+        if !m7_shot_done {
+            if t - m10_stage_tick > 40 { m10_fail("vp full screenshot timed out"); return 1 }
+            request_redraw()
+            return 0
+        }
+        if m10_pixel_state_ok("m10_1_vp_full.ppm", false) {
+            m9_write_step("/tmp/m10_vp_step", 1)
+            m10_stage = 4
+            m10_stage_tick = t
+            return 0
+        }
+        m10_retries += 1
+        if m10_retries <= 5 {
+            request_redraw()
+            m7_request_shot("m10_1_vp_full.ppm")
+            return 0
+        }
+        m10_fail("uncropped quadrant pixels did not match (viewport default sizing broken)")
+        return 1
+
+    case 4:
+        // Stage 1: set_source(TR green quadrant) + set_destination(120,80)
+        w := find_item(m10_vp_id)
+        vplog := m10_read_log("vp")
+        if w != nil && w.record.width == 120 && w.record.height == 80 && strings.contains(vplog, "M10_VP_STAGE1_CROP") {
+            cu0, cv0, cu1, cv1: f32 = 0, 0, 1, 1
+            shim.ts_surface_get_crop_uv(app.server, w.id, &cu0, &cv0, &cu1, &cv1)
+            fmt.printf("[m10-test] crop UV=(%.3f,%.3f)-(%.3f,%.3f) logical=%dx%d\n", cu0, cv0, cu1, cv1, w.record.width, w.record.height)
+            if math.abs(cu0 - 0.5) > 0.01 || math.abs(cv0 - 0.0) > 0.01 || math.abs(cu1 - 1.0) > 0.01 || math.abs(cv1 - 0.5) > 0.01 {
+                m10_fail("crop UV values do not match source (100,0,100x100) on 200x200 buffer")
+                return 1
+            }
+            r := m9_snap_and_rect(w)
+            m10_wx, m10_wy, m10_ww, m10_wh = r.x, r.y, r.w, r.h
+            m7_request_shot("m10_2_vp_crop.ppm")
+            m10_retries = 0
+            m10_stage = 5
+            m10_stage_tick = t
+            return 0
+        }
+        if t - m10_stage_tick > 100 {
+            lw, lh := 0, 0
+            if w != nil { lw = int(w.record.width); lh = int(w.record.height) }
+            m10_fail(fmt.tprintf("vp crop logical 120x80 not reached: lw=%d lh=%d log=%s", lw, lh, vplog))
+            return 1
+        }
+        return 0
+
+    case 5:
+        if !m7_shot_done {
+            if t - m10_stage_tick > 40 { m10_fail("vp crop screenshot timed out"); return 1 }
+            request_redraw()
+            return 0
+        }
+        if m10_pixel_state_ok("m10_2_vp_crop.ppm", true) {
+            fmt.println("[m10-test] vp crop pixels: all four sample points are green (TR quadrant isolated)")
+            m9_write_step("/tmp/m10_vp_step", 2)
+            m10_stage = 6
+            m10_stage_tick = t
+            return 0
+        }
+        m10_retries += 1
+        if m10_retries <= 5 {
+            request_redraw()
+            m7_request_shot("m10_2_vp_crop.ppm")
+            return 0
+        }
+        m10_fail("vp crop UV did not isolate TR green quadrant on screen")
+        return 1
+
+    case 6:
+        // Stage 2: set_destination(160,90) committed WITHOUT attach -> size updates and buffer kept
+        w := find_item(m10_vp_id)
+        vplog := m10_read_log("vp")
+        if w != nil && strings.contains(vplog, "M10_VP_STAGE2_NOATTACH dst=160x90 err=0") {
+            if w.record.width != 160 || w.record.height != 90 || !w.record.has_buffer {
+                m10_fail(fmt.tprintf("no-attach commit size/buffer wrong: record=%dx%d has_buffer=%v (want 160x90 true)",
+                    w.record.width, w.record.height, w.record.has_buffer))
+                return 1
+            }
+            r := m9_snap_and_rect(w)
+            m10_wx, m10_wy, m10_ww, m10_wh = r.x, r.y, r.w, r.h
+            m7_request_shot("m10_3_vp_noattach.ppm")
+            m10_retries = 0
+            m10_stage = 7
+            m10_stage_tick = t
+            return 0
+        }
+        if t - m10_stage_tick > 80 {
+            m10_fail(fmt.tprintf("vp no-attach stage timed out: log=%s", vplog))
+            return 1
+        }
+        return 0
+
+    case 7:
+        if !m7_shot_done {
+            if t - m10_stage_tick > 40 { m10_fail("vp no-attach screenshot timed out"); return 1 }
+            request_redraw()
+            return 0
+        }
+        ok1, r1, g1, b1 := m10_green_at("m10_3_vp_noattach.ppm", 0.25, 0.25)
+        ok2, r2, g2, b2 := m10_green_at("m10_3_vp_noattach.ppm", 0.75, 0.75)
+        if ok1 && ok2 {
+            fmt.println("[m10-test] no-attach viewport commit kept current buffer and green crop content")
+            m9_write_step("/tmp/m10_vp_step", 3)
+            m10_spawn("frac", "frac")
+            m10_stage = 8
+            m10_sub = 0
+            m10_stage_tick = t
+            return 0
+        }
+        m10_retries += 1
+        if m10_retries <= 5 {
+            request_redraw()
+            m7_request_shot("m10_3_vp_noattach.ppm")
+            return 0
+        }
+        m10_fail(fmt.tprintf("no-attach commit pixels not green: (%d,%d,%d) (%d,%d,%d)", r1, g1, b1, r2, g2, b2))
+        return 1
+
+    case 8:
+        // [display] scale -> wl_output scale/mode + wp_fractional_scale_v1 preferred_scale updates
+        flog := m10_read_log("frac")
+        if m10_sub == 0 {
+            if !strings.contains(flog, "M10_FRAC_PREF 120") {
+                if t - m10_stage_tick > 80 { m10_fail(fmt.tprintf("frac initial 120 pref missing: %s", flog)); return 1 }
+                return 0
+            }
+            // 1.5x fractional scale: wl_scale=2 (ceil), preferred_scale=180
+            shim.ts_server_set_output_scale(app.server, 2, 180)
+            m10_sub = 1
+            m10_stage_tick = t
+            return 0
+        }
+        if m10_sub == 1 {
+            if t - m10_stage_tick < 2 { request_redraw(); return 0 }
+            // Live-reload TOML with [display] scale = 1.25 -> preferred_scale = 150
+            toml_path := "/tmp/tessera-m10-scale.toml"
+            if os.write_entire_file(toml_path, "[display]\nscale = 1.25\n") != nil {
+                m10_fail("failed to write scale TOML")
+                return 1
+            }
+            if !load_config_from_path(toml_path, false) {
+                m10_fail("config parse/apply failed for [display] scale = 1.25")
+                return 1
+            }
+            if app.cfg.display_scale != 1.25 {
+                m10_fail(fmt.tprintf("app.cfg.display_scale not updated: %f", app.cfg.display_scale))
+                return 1
+            }
+            m10_sub = 2
+            m10_stage_tick = t
+            return 0
+        }
+        if strings.contains(flog, "M10_FRAC_UPDATES_OK") {
+            fmt.printf("[m10-test] [display] scale live reload and fractional preferred_scale verified\n")
+            // Restore 1.0x display scale for remaining tests
+            app.cfg.display_scale = 1.0
+            p1 := scene.output_scale_plan(1.0)
+            shim.ts_server_set_output_scale(app.server, p1.wl_scale, p1.preferred_frac_120)
+            m10_stage = 9
+            m10_stage_tick = t
+            m10_sub = 0
+            return 0
+        }
+        if t - m10_stage_tick > 100 {
+            m10_fail(fmt.tprintf("frac updates 180/150 not observed: %s", flog))
+            return 1
+        }
+        return 0
+
+    case 9:
+        // Wait for earlier clients to fully disconnect so only 'win' remains; spawn 'win'.
+        if m10_sub == 0 {
+            if t - m10_stage_tick == 1 {
+                for i in 0..<app.win_count {
+                    if app.windows[i].is_toplevel && app.windows[i].record.mapped {
+                        shim.ts_xdg_send_toplevel_close(app.server, app.windows[i].id)
+                    }
+                }
+            }
+            if t - m10_stage_tick < 6 {
+                request_redraw()
+                return 0
+            }
+            m10_spawn("win", "win")
+            m10_sub = 1
+            m10_stage_tick = t
+            return 0
+        }
+        w := m10_find_vp()
+        if w != nil && w.tex_uploaded {
+            m10_win_id = w.id
+            app.layout_kind = .Master_Stack
+            app.master_ratio = 0.58
+            focus_window(w.id)
+            apply_layout()
+            for i in 0..<8 { _ = step_springs(0.25) }
+            m9_write_step("/tmp/m10_win_step", 1)
+            m10_stage = 10
+            m10_stage_tick = t
+            return 0
+        }
+        if t - m10_stage_tick > 80 {
+            m10_fail("win client window did not map")
+            return 1
+        }
+        return 0
+
+    case 10:
+        // Client called xdg_toplevel.set_minimized -> compositor hides it from tree/layout/hit-test
+        w := find_item(m10_win_id)
+        winlog := m10_read_log("win")
+        if w != nil && w.is_minimized && strings.contains(winlog, "M10_CLIENT_SET_MINIMIZED") {
+            in_tree := wm.tree_find_leaf(&app.tree, w.id) >= 0
+            focus_left := (app.focused_id != w.id)
+            fmt.printf("[m10-test] client set_minimized: is_minimized=%v tree_leaf=%v focus_moved=%v\n", w.is_minimized, in_tree, focus_left)
+            if in_tree {
+                m10_fail("minimized window still in container tree")
+                return 1
+            }
+            m7_request_shot("m10_4_minimized.ppm")
+            m10_stage = 11
+            m10_stage_tick = t
+            return 0
+        }
+        if t - m10_stage_tick > 80 {
+            m10_fail(fmt.tprintf("client set_minimized did not minimize window: log=%s", winlog))
+            return 1
+        }
+        return 0
+
+    case 11:
+        if !m7_shot_done {
+            if t - m10_stage_tick > 30 { m10_fail("minimized screenshot timed out"); return 1 }
+            return 0
+        }
+        // Restore via real Alt+U keybinding path
+        press_alt_key(22, 0x0075)
+        m10_stage = 110
+        m10_stage_tick = t
+        return 0
+
+    case 110:
+        w := find_item(m10_win_id)
+        if w != nil && !w.is_minimized && wm.tree_find_leaf(&app.tree, w.id) >= 0 {
+            fmt.println("[m10-test] Alt+U restored minimized window to layout tree")
+            app.focused_id = w.id
+            focus_window(w.id)
+            press_alt_key(45, 0x0078) // Alt+X -> Toggle_Maximize
+            m10_stage = 12
+            m10_stage_tick = t
+            return 0
+        }
+        if t - m10_stage_tick > 40 {
+            m10_fail("Alt+U did not restore minimized window")
+            return 1
+        }
+        return 0
+
+    case 12:
+        w := find_item(m10_win_id)
+        winlog := m10_read_log("win")
+        if w != nil && w.is_maximized && strings.contains(winlog, "M10_CFG_MAX") {
+            fmt.printf("[m10-test] Alt+X maximized id=%d configure log seen (last_cfg=%dx%d)\n", w.id, w.last_cfg_w, w.last_cfg_h)
+            press_alt_key(33, 0x0066) // Alt+F -> Toggle_Fullscreen
+            m10_stage = 13
+            m10_stage_tick = t
+            return 0
+        }
+        if t - m10_stage_tick > 50 {
+            m10_fail(fmt.tprintf("Alt+X maximize failed: is_maximized=%v log=%s", w != nil && w.is_maximized, winlog))
+            return 1
+        }
+        return 0
+
+    case 13:
+        w := find_item(m10_win_id)
+        winlog := m10_read_log("win")
+        if w != nil && w.is_fullscreen && !w.is_maximized && strings.contains(winlog, "M10_CFG_FULL") {
+            for i in 0..<8 { _ = step_springs(0.25) }
+            m7_request_shot("m10_6_fullscreen.ppm")
+            m10_stage = 130
+            m10_stage_tick = t
+            return 0
+        }
+        if t - m10_stage_tick > 60 {
+            m10_fail(fmt.tprintf("Alt+F fullscreen failed: fs=%v log=%s", w != nil && w.is_fullscreen, winlog))
+            return 1
+        }
+        return 0
+
+    case 130:
+        if !m7_shot_done {
+            if t - m10_stage_tick > 30 { m10_fail("fullscreen screenshot timed out"); return 1 }
+            return 0
+        }
+        // Toggle fullscreen off via Alt+F again, then request client xdg_toplevel.resize
+        press_alt_key(33, 0x0066)
+        m10_stage = 14
+        m10_stage_tick = t
+        return 0
+
+    case 14:
+        w := find_item(m10_win_id)
+        winlog := m10_read_log("win")
+        if w != nil && !w.is_fullscreen && strings.contains(winlog, "M10_CFG_UNBOUND") {
+            m9_write_step("/tmp/m10_win_step", 3) // client calls xdg_toplevel.resize(bottom_right)
+            m10_stage = 15
+            m10_stage_tick = t
+            return 0
+        }
+        if t - m10_stage_tick > 60 {
+            m10_fail(fmt.tprintf("unfullscreen did not converge: fs=%v log=%s", w != nil && w.is_fullscreen, winlog))
+            return 1
+        }
+        return 0
+
+    case 15:
+        // Client-initiated xdg_toplevel.resize must start an interactive resize session.
+        w := find_item(m10_win_id)
+        winlog := m10_read_log("win")
+        if w != nil && app.rs_active && app.rs_surface_id == w.id && strings.contains(winlog, "M10_CLIENT_RESIZE_SENT") {
+            m10_rs_orig_master = app.master_ratio
+            nested_on_ptr_motion(nil, app.rs_start_x + 120, app.rs_start_y, u32(time_ms_now()))
+            grown := app.master_ratio > m10_rs_orig_master
+            nested_on_ptr_button(nil, 0x111, 0, u32(time_ms_now())) // release ends session
+            ended := !app.rs_active
+            fmt.printf("[m10-test] client resize request: session started, master_ratio %.3f -> %.3f, ended_on_release=%v\n",
+                m10_rs_orig_master, app.master_ratio, ended)
+            if !grown || !ended {
+                m10_fail("client-initiated interactive resize did not resize master ratio or end on release")
+                return 1
+            }
+            // Also verify Alt+right-drag start + motion + release
+            app.layout_kind = .Master_Stack
+            apply_layout()
+            for i in 0..<8 { _ = step_springs(0.25) }
+            r := window_screen_rect(w)
+            cx := i32(r.x + r.w * 0.7)
+            cy := i32(r.y + r.h * 0.7)
+            nested_on_ptr_motion(nil, cx, cy, u32(time_ms_now()))
+            app.alt_down = true
+            nested_on_ptr_button(nil, 0x111, 1, u32(time_ms_now()))
+            alt_started := app.rs_active && app.rs_surface_id == w.id
+            nested_on_ptr_motion(nil, cx + 60, cy, u32(time_ms_now()))
+            app.alt_down = false
+            nested_on_ptr_button(nil, 0x111, 0, u32(time_ms_now()))
+            if !alt_started || app.rs_active {
+                m10_fail(fmt.tprintf("Alt+right-drag resize session broken: started=%v active_after=%v", alt_started, app.rs_active))
+                return 1
+            }
+            fmt.println("[m10-test] Alt+right-drag interactive resize start/move/end verified")
+            if find_item(m10_win_id) != nil do shim.ts_xdg_send_toplevel_close(app.server, m10_win_id)
+            m10_spawn("vp-dup", "vdup")
+            m10_spawn("vp-badval", "vbadval")
+            m10_spawn("vp-badsize", "vbadsize")
+            m10_spawn("vp-oob", "voob")
+            m10_spawn("vp-nosurf", "vnosurf")
+            m10_stage = 16
+            m10_stage_tick = t
+            return 0
+        }
+        if t - m10_stage_tick > 60 {
+            m10_fail(fmt.tprintf("client xdg_toplevel.resize session not active: rs_active=%v log=%s", app.rs_active, winlog))
+            return 1
+        }
+        return 0
+
+    case 16:
+        ldup := m10_read_log("vdup")
+        lbv := m10_read_log("vbadval")
+        lbs := m10_read_log("vbadsize")
+        loob := m10_read_log("voob")
+        lns := m10_read_log("vnosurf")
+        if strings.contains(ldup, "M10_VP_DUP_ERR code=0") &&
+           strings.contains(lbv, "M10_VP_BADVAL_ERR code=0") &&
+           strings.contains(lbs, "M10_VP_BADSIZE_ERR code=1") &&
+           strings.contains(loob, "M10_VP_OOB_ERR code=2") &&
+           strings.contains(lns, "M10_VP_NOSURF_ERR code=3") {
+            fmt.println("[m10-test] viewporter protocol errors verified: viewport_exists=0 bad_value=0 bad_size=1 out_of_buffer=2 no_surface=3")
+            fmt.println("[self-test] PASS")
+            shim.ts_server_stop(app.server)
+            return 1
+        }
+        if t - m10_stage_tick > 100 {
+            m10_fail(fmt.tprintf("viewporter protocol error clients missing markers: dup=%v badval=%v badsize=%v oob=%v nosurf=%v",
+                strings.contains(ldup, "M10_VP_DUP_ERR code=0"),
+                strings.contains(lbv, "M10_VP_BADVAL_ERR code=0"),
+                strings.contains(lbs, "M10_VP_BADSIZE_ERR code=1"),
+                strings.contains(loob, "M10_VP_OOB_ERR code=2"),
+                strings.contains(lns, "M10_VP_NOSURF_ERR code=3")))
+            return 1
+        }
         return 0
     }
     return 0
@@ -3537,6 +4325,8 @@ main :: proc() {
             app.m8_test = true
         } else if args[i] == "--m9-test" {
             app.m9_test = true
+        } else if args[i] == "--m10-test" {
+            app.m10_test = true
         } else if args[i] == "--m5-test" {
             app.m5_test = true
         } else if args[i] == "--m3b-test" {
@@ -3666,6 +4456,7 @@ main :: proc() {
     shim.ts_session_lock_set_change_cb(app.server, on_lock_change_cb, nil)
     shim.ts_dnd_set_change_cb(app.server, on_dnd_change_cb, nil)
     shim.ts_xdg_set_state_cb(app.server, on_xdg_state_cb, nil)
+    shim.ts_xdg_set_minimized_cb(app.server, on_xdg_minimized_cb, nil)
     shim.ts_server_set_sighup_callback(app.server, reload_config_cb, nil)
     if dump_frame_path != "" {
         shim.ts_server_add_timer(app.server, 250, dump_frame_timer_cb, nil)
@@ -3793,6 +4584,13 @@ main :: proc() {
         app.cam.cx = f32(app.out_w) * 0.5
         app.cam.cy = f32(app.out_h) * 0.5
         shim.ts_server_add_timer(app.server, 100, m9_self_test_cb, nil)
+    }
+    if app.m10_test {
+        app.self_test_failed = false
+        app.cam.zoom = 1
+        app.cam.cx = f32(app.out_w) * 0.5
+        app.cam.cy = f32(app.out_h) * 0.5
+        shim.ts_server_add_timer(app.server, 100, m10_self_test_cb, nil)
     }
     if app.m5_test {
         app.self_test_failed = false

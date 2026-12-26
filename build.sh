@@ -39,7 +39,8 @@ ACT_XML="$ROOT_DIR/protocols/xdg-activation-v1.xml"
 LOCK_XML="$ROOT_DIR/protocols/ext-session-lock-v1.xml"
 PRES_XML="$ROOT_DIR/protocols/presentation-time.xml"
 FRAC_XML="$ROOT_DIR/protocols/fractional-scale-v1.xml"
-if [[ ! -f "$XDG_XML" || ! -f "$DECO_XML" || ! -f "$PS_XML" || ! -f "$LAYER_XML" || ! -f "$TI3_XML" || ! -f "$IM2_XML" || ! -f "$VK1_XML" || ! -f "$XDO_XML" || ! -f "$DM_BUF_XML" || ! -f "$ACT_XML" || ! -f "$LOCK_XML" || ! -f "$PRES_XML" || ! -f "$FRAC_XML" ]]; then
+VP_XML="$ROOT_DIR/protocols/viewporter.xml"
+if [[ ! -f "$XDG_XML" || ! -f "$DECO_XML" || ! -f "$PS_XML" || ! -f "$LAYER_XML" || ! -f "$TI3_XML" || ! -f "$IM2_XML" || ! -f "$VK1_XML" || ! -f "$XDO_XML" || ! -f "$DM_BUF_XML" || ! -f "$ACT_XML" || ! -f "$LOCK_XML" || ! -f "$PRES_XML" || ! -f "$FRAC_XML" || ! -f "$VP_XML" ]]; then
     echo "error: protocol XML not found under $XML_ROOT (install wayland-protocols)" >&2
     exit 1
 fi
@@ -89,16 +90,19 @@ wayland-scanner client-header "$PRES_XML"  "$GEN_DIR/presentation-time-client-pr
 wayland-scanner server-header "$FRAC_XML"  "$GEN_DIR/fractional-scale-v1-server-protocol.h"
 wayland-scanner private-code  "$FRAC_XML"  "$GEN_DIR/fractional-scale-v1-protocol.c"
 wayland-scanner client-header "$FRAC_XML"  "$GEN_DIR/fractional-scale-v1-client-protocol.h"
+wayland-scanner server-header "$VP_XML"    "$GEN_DIR/viewporter-server-protocol.h"
+wayland-scanner private-code  "$VP_XML"    "$GEN_DIR/viewporter-protocol.c"
+wayland-scanner client-header "$VP_XML"    "$GEN_DIR/viewporter-client-protocol.h"
 
 echo "[2/3] Compiling C shim..."
 CFLAGS=(-O2 -Wall -Wextra -Wno-unused-parameter -fPIC -I"$ROOT_DIR/c_shim" -I"$GEN_DIR" $(pkg-config --cflags "${ALL_PKGS[@]}"))
 OBJS=()
-for src in server_shim.c xdg_shim.c nested_shim.c data_shim.c layer_shell.c subsurface_shim.c ime_shim.c xdg_output_shim.c tty_shim.c dmabuf_shim.c cursor_shim.c activation_shim.c session_lock_shim.c presentation_shim.c scale_shim.c; do
+for src in server_shim.c xdg_shim.c nested_shim.c data_shim.c layer_shell.c subsurface_shim.c ime_shim.c xdg_output_shim.c tty_shim.c dmabuf_shim.c cursor_shim.c activation_shim.c session_lock_shim.c presentation_shim.c scale_shim.c viewporter_shim.c; do
     obj="$BUILD_DIR/${src%.c}.o"
     clang "${CFLAGS[@]}" -c "$ROOT_DIR/c_shim/$src" -o "$obj"
     OBJS+=("$obj")
 done
-for gen in xdg-shell-protocol.c xdg-decoration-protocol.c primary-selection-protocol.c wlr-layer-shell-protocol.c text-input-unstable-v3-protocol.c input-method-unstable-v2-protocol.c virtual-keyboard-unstable-v1-protocol.c xdg-output-protocol.c linux-dmabuf-v1-protocol.c xdg-activation-v1-protocol.c ext-session-lock-protocol.c presentation-time-protocol.c fractional-scale-v1-protocol.c; do
+for gen in xdg-shell-protocol.c xdg-decoration-protocol.c primary-selection-protocol.c wlr-layer-shell-protocol.c text-input-unstable-v3-protocol.c input-method-unstable-v2-protocol.c virtual-keyboard-unstable-v1-protocol.c xdg-output-protocol.c linux-dmabuf-v1-protocol.c xdg-activation-v1-protocol.c ext-session-lock-protocol.c presentation-time-protocol.c fractional-scale-v1-protocol.c viewporter-protocol.c; do
     obj="$BUILD_DIR/${gen%.c}.o"
     clang "${CFLAGS[@]}" -c "$GEN_DIR/$gen" -o "$obj"
     OBJS+=("$obj")
@@ -177,7 +181,20 @@ if [[ -f "$ROOT_DIR/tests/m9_client.c" ]]; then
         "$BUILD_DIR/xdg-shell-protocol.o" \
         "$BUILD_DIR/presentation-time-protocol.o" \
         "$BUILD_DIR/fractional-scale-v1-protocol.o" \
+        "$BUILD_DIR/viewporter-protocol.o" \
         -o "$BUILD_DIR/m9_client" $(pkg-config --libs wayland-client) \
+        ${TESSERA_EXTRA_LINK_FLAGS:-}
+fi
+
+if [[ -f "$ROOT_DIR/tests/m10_client.c" ]]; then
+    echo "[2i/3] Building M10 viewporter/state/input test client..."
+    clang -O2 -Wall -Wno-unused-parameter "${EXTRA_SYSROOT[@]}" -I"$GEN_DIR" $(pkg-config --cflags wayland-client) \
+        "$ROOT_DIR/tests/m10_client.c" \
+        "$BUILD_DIR/xdg-shell-protocol.o" \
+        "$BUILD_DIR/presentation-time-protocol.o" \
+        "$BUILD_DIR/fractional-scale-v1-protocol.o" \
+        "$BUILD_DIR/viewporter-protocol.o" \
+        -o "$BUILD_DIR/m10_client" $(pkg-config --libs wayland-client) \
         ${TESSERA_EXTRA_LINK_FLAGS:-}
 fi
 

@@ -22,6 +22,7 @@ struct ts_xdg_surface {
     int has_geo;
     /* M9: maximized / fullscreen / double-buffered size hints */
     int maximized, fullscreen;
+    int minimized; /* M10: set_minimized requested by client */
     int32_t min_w, min_h, max_w, max_h;
     int32_t pending_min_w, pending_min_h, pending_max_w, pending_max_h;
     uint32_t last_configure_states;
@@ -40,8 +41,11 @@ typedef struct ts_surface_ctx {
     int32_t staged_sub_x, staged_sub_y;
     int32_t pending_w, pending_h;
     int32_t current_w, current_h;
+    int32_t base_buf_w, base_buf_h;       /* physical pixel size of active content (survives post-upload release) */
+    int content_present;               /* 1 once non-NULL buffer promoted, until NULL attach */
     int32_t pending_scale, current_scale;
     int32_t has_buffer;
+    int attached_pending;             /* M10: wl_surface.attach issued since last commit (incl. NULL) */
 
     struct wl_resource **frame_cbs;
     int frame_cb_deferred;
@@ -80,6 +84,13 @@ typedef struct ts_surface_ctx {
     struct wl_listener frac_scale_listener;
     struct wl_list present_fbs;        /* feedback objects awaiting next commit (wl_list of ts_present_fb) */
     struct wl_list present_inflight;   /* feedback objects attached to an unpresented commit */
+    /* M10: wp_viewporter crop & scale (double-buffered, fixed-point 24.8 for source) */
+    void *vp_ctx;                     /* struct ts_vp_ctx* or NULL */
+    struct wl_resource *viewport_res; /* borrowed wp_viewport resource */
+    int vp_p_src_set, vp_c_src_set;
+    int32_t vp_p_sx, vp_p_sy, vp_p_sw, vp_p_sh;
+    int32_t vp_c_sx, vp_c_sy, vp_c_sw, vp_c_sh;
+    int32_t vp_p_dst_w, vp_p_dst_h, vp_c_dst_w, vp_c_dst_h; /* -1 = unset */
     struct ts_server *server;
 } ts_surface_ctx;
 
@@ -208,6 +219,13 @@ struct ts_server {
     void (*on_xdg_state_cb)(void *user, uint64_t sid, int maximized, int fullscreen,
                             int32_t min_w, int32_t min_h, int32_t max_w, int32_t max_h);
     void *xdg_state_user;
+    /* M10: viewporter, display refresh, minimized state */
+    struct wl_global *g_viewporter;
+    uint32_t output_refresh_mhz;
+    uint64_t refresh_ns;
+    uint64_t last_vblank_ns;
+    void (*on_xdg_minimized_cb)(void *user, uint64_t sid);
+    void *xdg_minimized_user;
 };
 
 ts_surface_ctx *ts_server_find_surface(ts_server *s, uint64_t surface_id);
@@ -317,6 +335,13 @@ void ts_presentation_on_surface_destroyed(ts_surface_ctx *sc);
 /* M9 scale_shim.c */
 int ts_scale_init(ts_server *s);
 void ts_scale_on_surface_destroyed(ts_surface_ctx *sc);
+void ts_scale_broadcast_preferred(ts_server *s, uint32_t frac120);
+
+/* M10 viewporter_shim.c */
+int ts_viewporter_init(ts_server *s);
+void ts_viewporter_on_surface_destroyed(ts_surface_ctx *sc);
+int ts_viewporter_on_commit(ts_surface_ctx *sc);
+int ts_buffer_pixel_dims(struct wl_resource *buf, int32_t *out_w, int32_t *out_h);
 
 /* M9 xdg_shim.c internal hook */
 void ts_xdg_emit_state_cb(ts_surface_ctx *sc);

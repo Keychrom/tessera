@@ -189,9 +189,12 @@ static void release_unlocked_bos(struct tty_impl *t, struct gbm_bo *keep_front, 
 }
 
 static void page_flip_done(int fd, unsigned int sequence, unsigned int tv_sec, unsigned int tv_usec, uint32_t crtc_id, void *user_data) {
-    (void)fd; (void)sequence; (void)tv_sec; (void)tv_usec; (void)crtc_id;
+    (void)fd; (void)sequence; (void)crtc_id;
     struct tty_impl *t = (struct tty_impl *)user_data;
     if (!t) return;
+    if (t->server && tv_sec != 0) {
+        ts_server_notify_vblank_ns(t->server, (uint64_t)tv_sec * 1000000000ULL + (uint64_t)tv_usec * 1000ULL);
+    }
     t->flip_pending = 0;
     if (t->next_bo) {
         t->front_bo = t->next_bo;
@@ -899,6 +902,11 @@ void ts_tty_attach_hooks(const ts_tty_hooks *hooks, void *user, void *ts_server_
         g_t->ctrl_mask = xkb_keymap_mod_get_index(km, "Control");
         g_t->shift_mask = xkb_keymap_mod_get_index(km, "Shift");
         g_t->super_mask = xkb_keymap_mod_get_index(km, "Mod4");
+        if (g_t->mode_info.clock > 0 && g_t->mode_info.htotal > 0 && g_t->mode_info.vtotal > 0) {
+            uint64_t den = (uint64_t)g_t->mode_info.htotal * (uint64_t)g_t->mode_info.vtotal;
+            uint64_t mhz = ((uint64_t)g_t->mode_info.clock * 1000000ULL + den / 2) / den;
+            if (mhz >= 20000 && mhz <= 1000000) ts_server_set_refresh_mhz(g_t->server, (uint32_t)mhz);
+        }
     }
 }
 

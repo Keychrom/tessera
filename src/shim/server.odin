@@ -205,6 +205,14 @@ foreign shim_lib {
 
     // M9: presentation-time, HiDPI scale and xdg-shell window state hints
     ts_server_set_output_scale :: proc(s: rawptr, output_scale_int: i32, preferred_frac_120: u32) ---
+    ts_xdg_set_minimized_cb :: proc(s: rawptr, cb: proc "c" (user: rawptr, sid: u64), user: rawptr) ---
+    ts_xdg_clear_minimized_flag :: proc(s: rawptr, surface_id: u64) ---
+    ts_xdg_set_toplevel_bounds_state :: proc(s: rawptr, surface_id: u64, maximized: i32, fullscreen: i32) ---
+    ts_server_set_refresh_mhz :: proc(s: rawptr, refresh_mhz: u32) ---
+    ts_server_set_refresh_ns_estimate :: proc(s: rawptr, refresh_ns: u64) ---
+    ts_server_get_refresh_ns :: proc(s: rawptr) -> u64 ---
+    ts_server_notify_vblank_ns :: proc(s: rawptr, vblank_ns: u64) ---
+    ts_surface_get_crop_uv :: proc(s: rawptr, surface_id: u64, out_u0, out_v0, out_u1, out_v1: ^f32) ---
     ts_presentation_feedback_count :: proc(s: rawptr) -> c.int ---
     ts_presentation_presented_count :: proc(s: rawptr) -> c.int ---
     ts_presentation_discarded_count :: proc(s: rawptr) -> c.int ---

@@ -20,6 +20,7 @@
 #include "xdg-shell-client-protocol.h"
 #include "presentation-time-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
+#include "viewporter-client-protocol.h"
 
 static struct wl_display *g_dpy;
 static struct wl_compositor *g_comp;
@@ -29,6 +30,7 @@ static struct wl_output *g_out;
 static uint32_t g_out_w = 1280, g_out_h = 720;
 static struct wp_presentation *g_pres;
 static struct wp_fractional_scale_manager_v1 *g_frac_mgr;
+static struct wp_viewporter *g_vp_mgr;
 
 static int g_dead = 0;
 
@@ -137,6 +139,8 @@ static void reg_global(void *data, struct wl_registry *r, uint32_t name, const c
         wp_presentation_add_listener(g_pres, &pres_listener, NULL);
     } else if (!strcmp(iface, wp_fractional_scale_manager_v1_interface.name)) {
         g_frac_mgr = wl_registry_bind(r, name, &wp_fractional_scale_manager_v1_interface, 1);
+    } else if (!strcmp(iface, wp_viewporter_interface.name)) {
+        g_vp_mgr = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
     }
 }
 static void reg_global_remove(void *data, struct wl_registry *r, uint32_t name) { (void)data; (void)r; (void)name; }
@@ -437,6 +441,9 @@ static int run_scale(void) {
     printf("M9_FRAC_PREF scale=%u\n", g_pref_scale);
     fflush(stdout);
 
+    if (!g_vp_mgr) { fprintf(stderr, "no viewporter global for fractional destination\n"); return 6; }
+    struct wp_viewport *vp = wp_viewporter_get_viewport(g_vp_mgr, g_surf);
+    wp_viewport_set_destination(vp, 400, 300);
     struct wl_buffer *b1 = make_buf(600, 450, 0xffd228d2u, 0, 0, 0);
     wl_surface_attach(g_surf, b1, 0, 0);
     wl_surface_damage(g_surf, 0, 0, 600, 450);
@@ -449,6 +456,7 @@ static int run_scale(void) {
     // Stage 2: compositor writes 2 -> destroy surface cleanly so it leaves the screen
     long long t1 = now_ms();
     while (read_step_file("/tmp/m9_scale_step") < 2 && now_ms() - t1 < 20000 && !display_failed()) pump_ms(40);
+    wp_viewport_destroy(vp);
     xdg_toplevel_destroy(g_tl);
     xdg_surface_destroy(g_xs);
     wl_surface_destroy(g_surf);

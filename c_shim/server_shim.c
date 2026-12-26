@@ -71,6 +71,7 @@ struct ts_buf_tracker {
 static void clear_buf_refs(ts_surface_ctx *sc, struct wl_resource *buf) {
     if (sc->pending_buffer == buf) {
         sc->pending_buffer = NULL;
+        sc->attached_pending = 0;
         if (!sc->staged_buffer) sc->has_buffer = 0;
     }
     if (sc->staged_buffer == buf) {
@@ -190,6 +191,7 @@ static void surface_handle_attach(struct wl_client *client, struct wl_resource *
     ts_surface_ctx *sc = (ts_surface_ctx *)wl_resource_get_user_data(r);
     if (!sc) return;
     surface_release_pending(sc);
+    sc->attached_pending = 1;
     sc->pending_buffer = buffer;
     if (buffer) track_buffer(sc, buffer);
     sc->has_buffer = buffer != NULL;
@@ -213,27 +215,13 @@ static void surface_handle_attach(struct wl_client *client, struct wl_resource *
             return;
         }
         int32_t scale = sc->pending_scale > 0 ? sc->pending_scale : 1;
-        if (scale > 1) {
-            if (w % scale != 0 || h % scale != 0) {
-                wl_resource_post_error(r, WL_SURFACE_ERROR_INVALID_SIZE, "buffer size not divisible by scale");
-                return;
-            }
-            sc->pending_w = w / scale;
-            sc->pending_h = h / scale;
-        } else if (sc->use_fractional_scale && sc->frac_scale_120 != 0 && sc->frac_scale_120 != 120) {
-            uint32_t f120 = sc->frac_scale_120;
-            int32_t lw = (int32_t)(((int64_t)w * 120 + (int64_t)f120 / 2) / (int64_t)f120);
-            int32_t lh = (int32_t)(((int64_t)h * 120 + (int64_t)f120 / 2) / (int64_t)f120);
-            if (lw < 1 || lh < 1 || lw > TESSERA_MAX_SURFACE_DIM || lh > TESSERA_MAX_SURFACE_DIM) {
-                wl_resource_post_error(r, WL_SURFACE_ERROR_INVALID_SIZE, "invalid fractional logical size %dx%d", lw, lh);
-                return;
-            }
-            sc->pending_w = lw;
-            sc->pending_h = lh;
-        } else {
-            sc->pending_w = w;
-            sc->pending_h = h;
-        }
+        /* Default logical size from integer buffer_scale; commit recomputes exact
+           size including wp_viewport crop/destination state. */
+        sc->pending_w = (scale > 1 && w % scale == 0) ? w / scale : w;
+        sc->pending_h = (scale > 1 && h % scale == 0) ? h / scale : h;
+    } else {
+        sc->pending_w = 0;
+        sc->pending_h = 0;
     }
 }
 
@@ -283,6 +271,18 @@ static void surface_handle_commit(struct wl_client *client, struct wl_resource *
     ts_surface_ctx *sc = (ts_surface_ctx *)wl_resource_get_user_data(r);
     if (!sc) return;
 
+    if (ts_viewporter_on_commit(sc) != 0) {
+        surface_release_pending(sc);
+        sc->has_buffer = 0;
+        sc->attached_pending = 0;
+        ts_flush_frame_callbacks(sc);
+        ts_server_flush_clients(sc->server);
+        return;
+    }
+
+    int had_attach = sc->attached_pending;
+    sc->attached_pending = 0;
+
     if (sc->role == 3) {
         ts_subsurface_on_surface_commit(sc);
         return;
@@ -299,13 +299,28 @@ static void surface_handle_commit(struct wl_client *client, struct wl_resource *
 
     /* IME input popup (5), cursor (6), session lock (7), DND icon (8): plain wl_surface buffer, compositor-positioned. */
     if (sc->role == 5 || sc->role == TS_ROLE_CURSOR || sc->role == TS_ROLE_LOCK || sc->role == TS_ROLE_DND_ICON) {
-        surface_release_current(sc);
-        sc->current_buffer = sc->pending_buffer;
-        sc->pending_buffer = NULL;
-        sc->current_w = sc->has_buffer ? sc->pending_w : 0;
-        sc->current_h = sc->has_buffer ? sc->pending_h : 0;
-        sc->current_scale = sc->pending_scale;
-        int has_buf5 = sc->has_buffer;
+        if (had_attach) {
+            surface_release_current(sc);
+            sc->current_buffer = sc->pending_buffer;
+            sc->pending_buffer = NULL;
+            sc->current_w = sc->has_buffer ? sc->pending_w : 0;
+            sc->current_h = sc->has_buffer ? sc->pending_h : 0;
+            sc->current_scale = sc->pending_scale;
+            if (sc->current_buffer && sc->current_w > 0 && sc->current_h > 0) {
+                sc->content_present = 1;
+                if (sc->current_buffer) ts_buffer_pixel_dims(sc->current_buffer, &sc->base_buf_w, &sc->base_buf_h);
+            } else {
+                sc->content_present = 0;
+                sc->base_buf_w = 0;
+                sc->base_buf_h = 0;
+            }
+        } else {
+            if (sc->pending_buffer) wl_buffer_send_release(sc->pending_buffer);
+            sc->pending_buffer = NULL;
+            sc->current_w = sc->pending_w;
+            sc->current_h = sc->pending_h;
+        }
+        int has_buf5 = sc->content_present;
         sc->has_buffer = 0;
         if (sc->server->hooks.on_surface_committed) {
             sc->server->hooks.on_surface_committed(sc->server->user, sc->id, sc->current_w, sc->current_h, has_buf5);
@@ -333,13 +348,28 @@ static void surface_handle_commit(struct wl_client *client, struct wl_resource *
         return;
     }
 
-    surface_release_current(sc);
-    sc->current_buffer = sc->pending_buffer;
-    sc->pending_buffer = NULL;
-    sc->current_w = sc->has_buffer ? sc->pending_w : 0;
-    sc->current_h = sc->has_buffer ? sc->pending_h : 0;
-    sc->current_scale = sc->pending_scale;
-    int has_buf = sc->has_buffer;
+    if (had_attach) {
+        surface_release_current(sc);
+        sc->current_buffer = sc->pending_buffer;
+        sc->pending_buffer = NULL;
+        sc->current_w = sc->has_buffer ? sc->pending_w : 0;
+        sc->current_h = sc->has_buffer ? sc->pending_h : 0;
+        sc->current_scale = sc->pending_scale;
+        if (sc->current_buffer && sc->current_w > 0 && sc->current_h > 0) {
+            sc->content_present = 1;
+            ts_buffer_pixel_dims(sc->current_buffer, &sc->base_buf_w, &sc->base_buf_h);
+        } else {
+            sc->content_present = 0;
+            sc->base_buf_w = 0;
+            sc->base_buf_h = 0;
+        }
+    } else {
+        if (sc->pending_buffer) wl_buffer_send_release(sc->pending_buffer);
+        sc->pending_buffer = NULL;
+        sc->current_w = sc->pending_w;
+        sc->current_h = sc->pending_h;
+    }
+    int has_buf = sc->content_present;
     sc->has_buffer = 0;
 
     ts_presentation_on_commit(sc, has_buf);
@@ -415,6 +445,7 @@ static void surface_on_destroy(struct wl_listener *l, void *data) {
 
     ts_presentation_on_surface_destroyed(sc);
     ts_scale_on_surface_destroyed(sc);
+    ts_viewporter_on_surface_destroyed(sc);
     ts_session_lock_on_surface_destroyed(sc);
     ts_dnd_on_surface_destroyed(sc);
     ts_xdg_on_surface_destroyed(sc);
@@ -570,9 +601,12 @@ static const struct wl_output_interface output_impl = { .release = output_releas
 static void send_output_props(ts_server *srv, struct wl_resource *r, uint32_t v) {
     int32_t w = srv->out_w > 0 ? srv->out_w : 1280;
     int32_t h = srv->out_h > 0 ? srv->out_h : 720;
+    int32_t scale = (srv && srv->output_scale > 0) ? srv->output_scale : 1;
+    int32_t mhz = (srv && srv->output_refresh_mhz > 0) ? (int32_t)srv->output_refresh_mhz : 60000;
+    /* wl_output.mode carries buffer/physical pixel dimensions (logical size * scale). */
     wl_output_send_geometry(r, 0, 0, 340, 190, WL_OUTPUT_SUBPIXEL_UNKNOWN, "tessera", "output", WL_OUTPUT_TRANSFORM_NORMAL);
-    wl_output_send_mode(r, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, w, h, 60000);
-    if (v >= 2) wl_output_send_scale(r, srv && srv->output_scale > 0 ? srv->output_scale : 1);
+    wl_output_send_mode(r, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, w * scale, h * scale, mhz);
+    if (v >= 2) wl_output_send_scale(r, scale);
     if (v >= 4) wl_output_send_name(r, "tessera-0");
     wl_output_send_done(r);
 }
@@ -581,11 +615,36 @@ void ts_server_set_output_scale(ts_server *s, int32_t output_scale_int, uint32_t
     if (!s) return;
     s->output_scale = output_scale_int > 0 ? output_scale_int : 1;
     s->preferred_frac_120 = preferred_frac_120 > 0 ? preferred_frac_120 : (uint32_t)(s->output_scale * 120);
+    ts_scale_broadcast_preferred(s, s->preferred_frac_120);
     struct ts_output_entry *oe;
     wl_list_for_each(oe, &s->output_resources, link) {
         if (oe->res) send_output_props(s, oe->res, wl_resource_get_version(oe->res));
     }
     ts_server_flush_clients(s);
+}
+
+void ts_server_set_refresh_mhz(ts_server *s, uint32_t refresh_mhz) {
+    if (!s || refresh_mhz < 1000 || refresh_mhz > 2000000) return;
+    s->output_refresh_mhz = refresh_mhz;
+    s->refresh_ns = (1000000000000ULL + refresh_mhz / 2) / refresh_mhz;
+    struct ts_output_entry *oe;
+    wl_list_for_each(oe, &s->output_resources, link) {
+        if (oe->res) send_output_props(s, oe->res, wl_resource_get_version(oe->res));
+    }
+    ts_server_flush_clients(s);
+}
+
+void ts_server_set_refresh_ns_estimate(ts_server *s, uint64_t refresh_ns) {
+    if (!s || refresh_ns == 0) return;
+    s->refresh_ns = refresh_ns;
+}
+
+uint64_t ts_server_get_refresh_ns(ts_server *s) {
+    return s ? s->refresh_ns : 16666667ULL;
+}
+
+void ts_server_notify_vblank_ns(ts_server *s, uint64_t vblank_ns) {
+    if (s) s->last_vblank_ns = vblank_ns;
 }
 
 void ts_server_set_output_size(ts_server *s, int32_t w, int32_t h) {
@@ -1114,7 +1173,10 @@ ts_server *ts_server_create(const char *socket_name, char *out_socket, size_t ou
 
     s->output_scale = 1;
     s->preferred_frac_120 = 120;
-    if (ts_xdg_init(s) != 0 || ts_data_device_init(s) != 0 || ts_layer_shell_init(s) != 0 || ts_ime_init(s) != 0 || ts_xdg_output_init(s) != 0 || ts_dmabuf_init(s) != 0 || ts_activation_init(s) != 0 || ts_session_lock_init(s) != 0 || ts_presentation_init(s) != 0 || ts_scale_init(s) != 0) {
+    s->output_refresh_mhz = 60000;
+    s->refresh_ns = 16666667ULL;
+    s->last_vblank_ns = 0;
+    if (ts_xdg_init(s) != 0 || ts_data_device_init(s) != 0 || ts_layer_shell_init(s) != 0 || ts_ime_init(s) != 0 || ts_xdg_output_init(s) != 0 || ts_dmabuf_init(s) != 0 || ts_activation_init(s) != 0 || ts_session_lock_init(s) != 0 || ts_presentation_init(s) != 0 || ts_scale_init(s) != 0 || ts_viewporter_init(s) != 0) {
         wl_display_destroy(display);
         free(s);
         return NULL;

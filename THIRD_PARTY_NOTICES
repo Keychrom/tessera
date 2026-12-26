@@ -46,6 +46,9 @@ compositors (such as LieraOS/odin-compositor or niri) is copied or translated.
    - protocols/fractional-scale-v1.xml (wp_fractional_scale_manager_v1 / wp_fractional_scale_v1)
      License: MIT (license text is in the XML <copyright> element)
      Copyright © 2022 Kenny Levinsen
+   - protocols/viewporter.xml (wp_viewporter / wp_viewport)
+     License: MIT (license text is in the XML <copyright> element)
+     Copyright © 2013-2016 Collabora, Ltd.
    - protocols/virtual-keyboard-unstable-v1.xml (zwp_virtual_keyboard_v1)
      License: MIT (license text and copyright list are in the XML <copyright> element)
      Copyright © 2008-2011 Kristian Høgsberg

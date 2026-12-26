@@ -296,7 +296,18 @@ static void tl_unset_fullscreen(struct wl_client *c, struct wl_resource *r) {
     notify_state_and_fallback_cfg(xds, xds->sc->current_w > 0 ? xds->sc->current_w : 800,
                                   xds->sc->current_h > 0 ? xds->sc->current_h : 600);
 }
-static void tl_set_minimized(struct wl_client *c, struct wl_resource *r) { (void)c;(void)r; }
+static void tl_set_minimized(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    struct ts_xdg_surface *xds = wl_resource_get_user_data(r);
+    if (!xds || !xds->sc) return;
+    if (xds->minimized) return;
+    xds->minimized = 1;
+    ts_server *s = xds->sc->server;
+    if (s && s->on_xdg_minimized_cb) {
+        s->on_xdg_minimized_cb(s->xdg_minimized_user, xds->sc->id);
+    }
+    if (s) ts_server_flush_clients(s);
+}
 
 void ts_xdg_set_state_cb(ts_server *s, void (*cb)(void *user, uint64_t sid, int maximized, int fullscreen,
                                                  int32_t min_w, int32_t min_h, int32_t max_w, int32_t max_h), void *user) {
@@ -314,6 +325,24 @@ static void apply_double_buffered_hints(struct ts_xdg_surface *xds) {
     xds->max_w = xds->pending_max_w;
     xds->max_h = xds->pending_max_h;
     if (changed) ts_xdg_emit_state_cb(xds->sc);
+}
+
+void ts_xdg_set_toplevel_bounds_state(ts_server *s, uint64_t surface_id, int32_t maximized, int32_t fullscreen) {
+    ts_surface_ctx *sc = s ? ts_server_find_surface(s, surface_id) : NULL;
+    if (!sc || !sc->xds) return;
+    sc->xds->maximized = maximized != 0 ? 1 : 0;
+    sc->xds->fullscreen = fullscreen != 0 ? 1 : 0;
+}
+
+void ts_xdg_set_minimized_cb(ts_server *s, void (*cb)(void *user, uint64_t sid), void *user) {
+    if (!s) return;
+    s->on_xdg_minimized_cb = cb;
+    s->xdg_minimized_user = user;
+}
+
+void ts_xdg_clear_minimized_flag(ts_server *s, uint64_t surface_id) {
+    ts_surface_ctx *sc = s ? ts_server_find_surface(s, surface_id) : NULL;
+    if (sc && sc->xds) sc->xds->minimized = 0;
 }
 
 static const struct xdg_toplevel_interface xdg_toplevel_impl = {

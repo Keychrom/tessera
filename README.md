@@ -8,8 +8,8 @@
 - 設計の正本: [`DESIGN.md`](./DESIGN.md)
 - 貢献ガイド（英語）: [`CONTRIBUTING.md`](./CONTRIBUTING.md)
 
-> **Status: M8（`ext_session_lock_v1` セッションロック・`wl_data_device` ドラッグ＆ドロップ・公開貢献規程 `CONTRIBUTING.md`）＋ M7（サーバーサイドカーソル・`xdg_activation_v1`・TTY セッション／インストール整備）＋ M6（`zwp_linux_dmabuf_v1` dmabuf 取り込み）＋ M5（2パス FBO シェーダー・空間カメラ Overview・Layout_Edit・Grid）＋ M4（TTY バックエンド実装・ビルド／診断確認済み、実機未検証）＋ Waybar・Quickshell 対応 — まだ開発初期**
-> 既存の Wayland セッション内に `tessera` の窓を開き、その中で複数の `foot` がマスター／スタック・BSP・モノクルのツリー配置で並び、スプリングによる位置・サイズ補間・モード操作・ポップアップ表示に加えて、TOML 設定ファイルのライブリロード、layer-shell（外部パネル・壁紙）、クリップボードとプライマリセレクションによるコピペ、サブサーフェス合成、`text-input-v3` ＋ `input-method-v2` による fcitx5 日本語入力に加え、M5 の 2 パス FBO シェーダー効果（角丸・ブラー・フェード）、`Alt+V` の空間カメラ Overview（俯瞰）、`Alt+L` の Layout_Edit モード、`Alt+G` の Grid 配置、M6 の `zwp_linux_dmabuf_v1`（v3、LINEAR 修飾子・ARGB8888/XRGB8888）による dmabuf バッファの EGLImage GPU 取り込みに加え、M7 のサーバーサイドカーソル描画（クライアントカーソル面＋内蔵フォールバック矢印）と `xdg_activation_v1` によるフォーカス昇格が動く段階です。**日常の実用環境で使える状態ではありません**。`--backend tty` による TTY 直接起動（libseat + DRM atomic + GBM + libinput）を実装しましたが、開発環境が WSL（実 DRM コネクタ・物理入力なし）のため **実機 TTY 上の動作は未検証**です。dmabuf のタイル化 modifier／マルチプレーン YUV・`wl_drm`・XWayland は未対応です。
+> **Status: M10（`wp_viewporter` クロップ／スケーリング・`[display] scale` の分数スケール設定・最小化と最大化／フルスクリーンショートカット・インタラクティブリサイズ）＋ M9（`wp_presentation-time`・整数／分数 HiDPI・`xdg-shell` 最大化／フルスクリーンと min/max サイズ制約）＋ M8（`ext_session_lock_v1` セッションロック・`wl_data_device` ドラッグ＆ドロップ・公開貢献規程 `CONTRIBUTING.md`）＋ M7（サーバーサイドカーソル・`xdg_activation_v1`・TTY セッション／インストール整備）＋ M6（`zwp_linux_dmabuf_v1` dmabuf 取り込み）＋ M5（2パス FBO シェーダー・空間カメラ Overview・Layout_Edit・Grid）＋ M4（TTY バックエンド実装・ビルド／診断確認済み、実機未検証）＋ Waybar・Quickshell 対応 — まだ開発初期**
+> 既存の Wayland セッション内に `tessera` の窓を開き、その中で複数の `foot` がマスター／スタック・BSP・モノクル・Grid のツリー配置で並び、スプリングによる位置・サイズ補間・モード操作・ポップアップ表示に加えて、TOML 設定ファイルのライブリロード（`[display] scale` の分数スケールを含む）、layer-shell（外部パネル・壁紙）、クリップボードとプライマリセレクション・DND、サブサーフェス合成、`text-input-v3` ＋ `input-method-v2` による fcitx5 日本語入力、M5 の 2 パス FBO シェーダー効果・`Alt+V` の Overview・`Alt+L` の Layout_Edit・`Alt+G` の Grid、M6 の `zwp_linux_dmabuf_v1` GPU 取り込み、M7 のサーバーサイドカーソルと `xdg_activation_v1`、M8 のセッションロック、M9 の `wp_presentation-time` と `xdg-shell` 最大化・フルスクリーンに加え、M10 の `wp_viewporter` による標準的なクロップ／分数スケール描画、`Alt+F`／`Alt+X`／`Alt+Z`／`Alt+U` の窓状態操作と `Alt`＋右ドラッグ／`xdg_toplevel.resize` のインタラクティブリサイズが動く段階です。**日常の実用環境で使える状態ではありません**。`--backend tty` による TTY 直接起動（libseat + DRM atomic + GBM + libinput）を実装しましたが、開発環境が WSL（実 DRM コネクタ・物理入力なし）のため **実機 TTY 上の動作は未検証**です。dmabuf のタイル化 modifier／マルチプレーン YUV・`wl_drm`・XWayland・`xdg_toplevel.move` は未対応です。
 
 ---
 
@@ -47,6 +47,11 @@ It does **not** use `wlroots` or `Smithay`: protocol semantics, SHM surface mana
 | Normal | `Alt+M` | Toggle `Monocle` (returns to `Master_Stack`) |
 | Normal | `Alt+B` | Toggle `BSP` (returns to `Master_Stack`) |
 | Normal | `Alt+G` | Toggle `Grid` (returns to `Master_Stack`) |
+| Normal | `Alt+F` | Toggle `fullscreen` on focused window (`FULLSCREEN` state) |
+| Normal | `Alt+X` | Toggle `maximized` on focused window (`MAXIMIZED` state; `X` uppercase also works) |
+| Normal | `Alt+Z` | Minimize focused window (removes leaf from tile tree, moves focus to next window) |
+| Normal | `Alt+U` | Restore most recently minimized window back into the tile tree |
+| Normal | `Alt` + Right mouse drag (`0x111`) | Interactive resize of focused/hit window via nearest split ratio (`Esc` or button release ends) |
 | Normal | `Alt+V` | Enter `Overview` (camera zooms out, violet border, non-selected windows dimmed) |
 | Overview | `H` / `J` / `K` / `L` or arrows (no Mod) | Move selection highlight between windows (client keyboard focus stays put) |
 | Overview | `Enter` / `Alt+V` / Left click | Confirm selection, focus that window, and return camera to 1x (`Normal`) |
@@ -92,13 +97,27 @@ The self-test starts 3 `foot` instances and verifies container-tree leaves and M
 - **`wl_data_device` drag-and-drop (`c_shim/data_shim.c`)**: implements `start_drag` (v1) plus v3 action negotiation (`wl_data_source.set_actions`, `wl_data_offer.set_actions`, `source_actions` / `action` events, `drop` / `dnd_drop_performed` / `dnd_finished` / `finish`). Reused sources (`set_selection` then `start_drag` or vice versa) are rejected with `WL_DATA_DEVICE_ERROR_USED_SOURCE`; icon surfaces with an existing role get `WL_DATA_DEVICE_ERROR_ROLE`; `offer.finish` before drop gets `WL_DATA_OFFER_ERROR_INVALID_FINISH`. DND icon surfaces (`TS_ROLE_DND_ICON = 8`) follow `wl_surface.offset` and draw below the cursor. Leaving the origin or moving between targets sends `leave` / `enter` (with `data_offer` + MIME `offer` + `source_actions` emitted *before* `enter`). Right-click, origin/source destruction, dropping outside any target, or starting session lock cancels the drag with `cancelled`.
 - **Pure policy and tests**: action negotiation and lock visibility/focus rules live in `src/scene/lock_dnd_policy.odin` (tested in `lock_dnd_policy_test.odin`). `CONTRIBUTING.md` documents architecture rules, testing requirements, and an 8-step protocol implementation checklist.
 
-### Known limitations (updated at M7)
+### Milestone M9 (`wp_presentation-time`, HiDPI/fractional scale, `xdg-shell` states & size hints)
+
+- **`wp_presentation` (v2)**: `clock_id = CLOCK_MONOTONIC`, per-surface feedback queue with `sync_output`, `presented` (monotonic `seq`, `VSYNC` kind, refresh period derived from output mHz) and `discarded` for replaced or NULL-buffer commits.
+- **HiDPI & fractional scale**: integer `buffer_scale` buffers are uploaded at native pixel size (no CPU downsampling) and scaled in UV space to their logical rectangle; `wp_fractional_scale_v1` v1 advertises `preferred_scale` (120ths) and rounds surface logical size accordingly.
+- **`xdg-shell` states & hints**: `set_min_size`/`set_max_size` double-buffered and validated (`invalid_size`), `set_maximized`/`set_fullscreen` mutually exclusive with exclusive state masks (`MAXIMIZED` or `FULLSCREEN`, `TILED_*` for normal windows), tiered draw order (fullscreen above normal/maximized windows, below popups), and size-hint clamping.
+
+### Milestone M10 (`wp_viewporter`, `[display] scale`, minimize/restore, interactive resize)
+
+- **`wp_viewporter` (v1, `c_shim/viewporter_shim.c`)**: `set_source` (24.8 fixed point, normalized into texture UVs in both 2-pass FBO and direct paths) and `set_destination` with double-buffered commit promotion. Protocol errors implemented and tested: `viewport_exists` (0), `bad_value` (0), `bad_size` (1, non-integer source size without destination), `out_of_buffer` (2), `no_surface` (3). Clients that survive without attaching on a viewport-only commit keep their current buffer and crop via tracked `content_present` / `base_buf_w/h` metadata (tessera releases `current_buffer` after texture upload).
+- **`[display] scale` (1.0–4.0)**: TOML config with live reload. `scene.output_scale_plan` maps `scale` to integer `wl_output.scale = ceil(scale)` and `preferred_frac_120 = round(scale*120)` (e.g. `1.5` → `wl_scale=2`, `preferred_scale=180`), re-broadcasts `preferred_scale` to existing fractional-scale objects and `scale`/`mode` to `wl_output` resources. TTY DRM modes also feed `ts_server_set_refresh_mhz` so `wp_presentation` reports a matching `refresh_ns`.
+- **Minimize, restore, fullscreen, maximize**: `xdg_toplevel.set_minimized` (and `Alt+Z`) removes the window from the tile tree and skips it in rendering and pointer hit-testing; `Alt+U` re-inserts it next to the focused window. `Alt+F` toggles fullscreen and `Alt+X` toggles maximize through the same `configure` state machinery as client requests.
+- **Interactive resize (`src/wm/interactive_resize.odin`)**: triggered by `xdg_toplevel.resize` or `Alt`+right-drag. Computes clamped target size from drag delta and resize edges (`resize_target_from_drag`, clamped to min/max hints) and maps it onto tile splits (`master_ratio` in `Master_Stack`, nearest Horizontal/Vertical branch ratios in `BSP` via `tree_apply_focused_target_size`). Ends on button release or `Esc`.
+
+### Known limitations (updated at M10)
 
 - **dmabuf scope**: `zwp_linux_dmabuf_v1` is advertised at v3 (no v4 `dmabuf_feedback`), LINEAR modifier only, and only for `ARGB8888`/`XRGB8888` single-plane buffers. Tiled/compressed modifiers, YUV multi-plane formats, and legacy `wl_drm` are **not supported**. NVIDIA proprietary drivers, multi-GPU, and HDR remain out of scope. Real TTY/KMS operation on physical GPUs is still untested in our WSL environment.
-- **SHM fallback & scaling**: SHM pixels are copied into CPU memory on commit and uploaded via `glTexImage2D`. Size interpolation scales the last committed texture until the client's new size commits.
+- **SHM fallback & scaling**: SHM pixels are copied into CPU memory on commit and uploaded via `glTexImage2D`, then released on the compositor side after upload (`current_buffer` is dropped; `content_present` and `base_buf_w/h` track the active content). Size interpolation scales the last committed texture until the client's new size commits.
+- **Fractional scaling model**: canonical fractional-scale clients should use `wp_fractional_scale_v1` **together with `wp_viewporter`** (or integer `buffer_scale`). Legacy `wl_output.scale` only carries an integer (`ceil(scale)`), and surfaces using fractional scale without `wp_viewporter` fall back to internal logical-size rounding of the attached buffer. Output scale is global to the single advertised output (no per-monitor scale switching yet).
 - **Cursor scope**: cursor surfaces are rendered with software compositing on the GPU framebuffer (not a hardware KMS cursor plane); hotspot scaling is 1:1 logical pixels. Only the client under the pointer can keep its cursor active, and the cursor reverts to the fallback arrow over background or another client's window until that client calls `set_cursor`.
 - **Activation scope**: `xdg_activation_v1` tokens do not expire on a timer yet (bounded ring of 128 outstanding tokens) and accept any caller holding a valid token regardless of the requesting `set_surface` / `set_app_id` fields.
-- **Unimplemented / partial**: drag-and-drop (`start_drag`), XWayland, fraction-scale (fractional scaling of scale=1 client buffers is limited), and blur-behind (current blur is a 9-tap blur of the window content itself).
+- **Unimplemented / partial**: `xdg_toplevel.move` (interactive floating move), taskbar/minimized-window switcher UI, XWayland, and blur-behind (current blur is a 9-tap blur of the window content itself). `wp_presentation.presented` timestamps are frame-completion times rather than hardware page-flip timestamps.
 
 ---
 
@@ -120,6 +139,7 @@ wlroots も Smithay も使わず、Wayland プロトコルの意味論・合成�
 - **M5（2パス FBO・空間カメラ Overview・Grid・Layout_Edit）**: 窓ごとに一度オフスクリーン FBO へ描いてから専用シェーダーで画面へ合成する 2 パス描画（SDF 角丸・任意の 9 タップブラー・open 時のフェード＆スケール）を追加しました。`[effects] enabled = false` にすれば従来の直接 1 パス描画だけになります。`Alt+V` の Overview ではカメラが引いて全窓を俯瞰し、非選択窓を少し暗くして選択中の窓を紫の枠線で強調します（`hjkl`／矢印で選択移動、`Enter`／クリック／`Alt+V` で確定、`Esc` でキャンセル）。`Alt+L` の Layout_Edit では緑の枠線が付き、`h/j/k/l`（修飾キーなし）で分割比率を直接編集できます。`Alt+G` で Grid（近方形の格子配置）とマスター／スタックを切り替えられます。 `waybar` などの外部バーや壁紙クライアント向けに `zwlr_layer_shell_v1` を実装しています。4 レイヤー（`background` / `bottom` / `top` / `overlay`）、アンカー指定のサイズ決定、`set_exclusive_zone` によるタイル用の利用可能領域（usable area）の縮小、初回 `configure` と `ack_configure` の同期に対応しています。layer 窓はタイルツリーに入りません。
 - **M6（GPU dmabuf 取り込み `zwp_linux_dmabuf_v1`）**: dmabuf ベースの `wl_buffer` をコンポジターで受け取り、`eglCreateImageKHR`（`EGL_LINUX_DMA_BUF_EXT`）→ `glEGLImageTargetTexture2DOES` で GLES テクスチャへゼロコピー取り込みします（非対応環境では `mmap` コピーにフォールバック）。v3 プロトコル（`create`／`create_immed`・`modifier` イベント）を公開し、フォーマットは `ARGB8888`／`XRGB8888`、修飾子は `LINEAR` のみを広告します。`Y_INVERT` フラグの上下反転補正や、非対応 modifier の非致命 `failed` 通知・不正パラメータのプロトコルエラー拒否も実装しています。タイル化 modifier・YUV マルチプレーン・旧 `wl_drm` は未対応です。
 - **M7（サーバーサイドカーソル・`xdg_activation_v1`）**: `wl_pointer.set_cursor` で指定されたカーソルサーフェスを専用ロール（`TS_ROLE_CURSOR = 6`）で追跡し、hotspot を考慮した位置に最前面のソフトウェアカーソルとして描画します。NULL カーソルや未対応領域上では内蔵の白黒矢印カーソルに切り替わります。`xdg_activation_v1` による外部アプリからのフォーカス昇格（トークン使い捨て・推測困難なランダム鍵）にも対応しました。
+- **M10（`wp_viewporter`・分数スケール設定・最小化／最大化・インタラクティブリサイズ）**: `wp_viewporter`（v1）を実装し、クライアントが指定した `set_source` の切り出し矩形をテクスチャ UV で切り出して `set_destination` の論理サイズへ描きます（2パス FBO・1パス直描きともに対応）。`~/.config/tessera/config.toml` の `[display] scale`（`1.0`〜`4.0`、例 `1.5`）をライブリロードで変更すると、`wl_output.scale`（整数切り上げ）と `wp_fractional_scale_v1` の `preferred_scale`（120 分率）と `wl_output` のモード解像度が一括で更新されます。`Alt+F` でフルスクリーン、`Alt+X` で最大化、`Alt+Z` で最小化（タイルツリーから葉を外して他窓へフォーカス）、`Alt+U` で直近の最小化窓を復帰できます。`Alt`＋右ドラッグや `xdg_toplevel.resize` によるインタラクティブリサイズは、min/max ヒントでクランプした目標サイズをスプリット比率（Master_Stack の `master_ratio` や BSP の最寄り分割）に反映して滑らかに配置を変えます。
 - **コピペ・プライマリセレクション（M3a）**: `wl_data_device`（`text/plain` 等）と `zwp_primary_selection`（中クリック貼り付け用）の両方に対応し、通常のテキストクリップボード操作が動きます（ドラッグ＆ドロップは未対応）。
 
 ### ライセンスと参考実装のルール
@@ -302,8 +322,31 @@ open_fade = true          # 新規窓のフェード＆スケール補間
 
 `tests/m9_client.c` を `pres`・`scale`・`fracdup`・`badsize`・`xdgstate` の 5 モードで起動します。
 - `pres`: `wp_presentation`（v2 広告、`clock_id` で `CLOCK_MONOTONIC` を通知）に対して `feedback(surface, cb)` で `wp_presentation_feedback` を登録し、1 枚目の通常バッファ提示で `sync_output`（バインド済み `wl_output` ごと）・`presented`（`sec_hi/sec_lo`・`nsec < 1e9`・`refresh_ns`・単調増加する `seq`・`WP_PRESENTATION_FEEDBACK_KIND_VSYNC`）を受け取ること、次の提示前に置き換えられた未提示フィードバックが `discarded` で破棄されること、NULL バッファ（非表示）commit に紐付いたフィードバックが即座に `discarded` になることを検証します。
-- `scale` / `fracdup`: 整数 `wl_surface.set_buffer_scale(2)` で物理 `600×600`・論理 `300×300` を attach し、CPU 側の間引き縮小を廃止して**バッファ原寸のままテクスチャ化**するため、物理奇数列 `x=101` の 1 物理ピクセル赤線（旧方式の 2 ピクセル間引きでは消える位置）が描画結果 PPM（`/tmp/m9_1_hidpi_scale2.ppm`）に残ることをピクセルと PNG 目視の両方で確認します。次に `wp_fractional_scale_manager_v1` で `preferred_scale=180`（1.5x）を受け取り、物理 `600×450` バッファから論理 `400×300` を算出（`/tmp/m9_2_fractional.ppm` で色を確認）します。`fracdup` が同一 `wl_surface` への 2 回目の `get_fractional_scale` で `WP_FRACTIONAL_SCALE_MANAGER_V1_ERROR_FRACTIONAL_SCALE_EXISTS` を受けることも検証します。
+- `scale` / `fracdup`: 整数 `wl_surface.set_buffer_scale(2)` で物理 `600×600`・論理 `300×300` を attach し、CPU 側の間引き縮小を廃止して**バッファ原寸のままテクスチャ化**するため、物理奇数列 `x=101` の 1 物理ピクセル赤線（旧方式の 2 ピクセル間引きでは消える位置）が描画結果 PPM（`/tmp/m9_1_hidpi_scale2.ppm`）に残ることをピクセルと PNG 目視の両方で確認します。次に `wp_fractional_scale_manager_v1` で `preferred_scale=180`（1.5x）を受け取り、`wp_viewporter` の `set_destination(400, 300)` を併用して物理 `600×450` バッファから論理 `400×300` を得ます（`/tmp/m9_2_fractional.ppm` で色を確認）。`fracdup` が同一 `wl_surface` への 2 回目の `get_fractional_scale` で `WP_FRACTIONAL_SCALE_MANAGER_V1_ERROR_FRACTIONAL_SCALE_EXISTS` を受けることも検証します。
 - `xdgstate` / `badsize`: `set_min_size(400,300)`・`set_max_size(1000,900)` が double-buffered（`wl_surface.commit` で確定し WM へ通知）に反映されること、`set_maximized` で `MAXIMIZED` state と作業領域サイズ（max ヒント `1000` でクランプされた `1000×720`）の `configure`、画像のシアン `0x14d2dc` 塗り（`/tmp/m9_3_maximized.ppm`）が得られることを確認します。`set_fullscreen(NULL)` では `MAXIMIZED`／`TILED_*` を含まない `FULLSCREEN` state と出力全面 `1280×720` で `configure` され、パネル類や通常タイル窓より上に描画されて画面四隅までピンク `0xe628aa` になること（`/tmp/m9_4_fullscreen.ppm`）を検証します。`unset_fullscreen`・`set_maximized` → `unset_maximized` で通常の `TILED_*` 状態へ戻り、`badsize`（max `300×200` に対し min `400×300`）が `XDG_TOPLEVEL_ERROR_INVALID_SIZE` で拒否されることを確認して `[self-test] PASS` を出します。
+
+### M10 の自動セルフテスト（`wp_viewporter`・`[display] scale`・最小化／最大化・インタラクティブリサイズ）
+
+```bash
+./build/tessera --socket tessera-m10test --m10-test
+```
+
+`tests/m10_client.c` を `pres`・`vp`・`frac`・`win` と 5 つのエラーモード（`vp-dup`・`vp-badval`・`vp-badsize`・`vp-oob`・`vp-nosurf`）で起動して順に検証し、すべて通ると `[self-test] PASS` を出力して終了します（検証用 PPM は `/tmp/m10_1_vp_full.ppm`・`/tmp/m10_2_vp_crop.ppm`・`/tmp/m10_3_vp_noattach.ppm`・`/tmp/m10_4_minimized.ppm`・`/tmp/m10_6_fullscreen.ppm`）。
+
+- **`wp_presentation` リフレッシュ周期**: 出力リフレッシュを 120 Hz（`120000` mHz）に設定し、`wl_output` の mode refresh が `120000` で `presented` の `refresh_ns` が `8333333`（`1e12 / 120000` 丸め）になることを確認します。
+- **`wp_viewporter` のクロップ・論理サイズ・no-attach commit**: 4 象限を赤・緑・青・黄に塗った 200×200 バッファの 4 色をピクセルで確認後、`set_source(100, 0, 100, 100)`（固定小数点換算値）＋ `set_destination(120, 80)` で論理サイズが `120x80`、テクスチャ UV が `(0.5, 0)-(1, 0.5)` になり、画面上のサンプル点がすべて右上象限の緑になることを確認します。続けて attach なしで `set_destination(160, 90)` のみ変更する commit でもクロップ内容と現在バッファが維持されることを検証します。
+- **`[display] scale` ライブリロード**: 設定ファイルの `scale` を `1.0` → `1.5` → `1.25` と書き換えて `SIGHUP` を送り、`preferred_scale` が `120` → `180` → `150` と再送され、`wl_output` の scale／mode が `1`・`1280x720` から `2`・`2560x1440` へ切り替わることを確認します。
+- **最小化・復帰・最大化・リサイズ**: `win` クライアントからの `xdg_toplevel.set_minimized` でタイルツリーから葉が外れてフォーカスが移り、`Alt+U` でツリーへ復帰すること、`Alt+X` で `MAXIMIZED` の `1280x720` configure が届くこと、`xdg_toplevel.resize` 要求と `Alt`＋右ドラッグの両方でインタラクティブリサイズが始まって `master_ratio` が変化し、ボタン解放で終了することを検証します。
+- **プロトコルエラー 5 種**: `wp_viewporter` の `viewport_exists`（コード 0）、`wp_viewport` の `bad_value`（0）・`bad_size`（1、destination 未設定での小数 source サイズ）・`out_of_buffer`（2）・`no_surface`（3）が正しいエラーコードとインターフェース名でクライアントを切断することを確認します（サーバー標準出力の `error in client communication (pid ...)` はこの意図的な切断テストの正常ログです）。
+
+分数スケールの設定例（`~/.config/tessera/config.toml`）:
+
+```toml
+[display]
+scale = 1.5   # 1.0..4.0。wl_output.scale = ceil(scale) = 2、preferred_scale = 180 (1.5x)
+```
+
+分数スケールのクライアントでは `wp_fractional_scale_v1` と `wp_viewporter` を併用する標準的な実装方式を推奨します（`set_destination` による論理サイズ指定とバッファのクロップに対応）。`[display] scale` のライブリロードは通常の設定リロードと同じく自動（400ms の mtime 監視）または `pkill -HUP tessera` で反映されます。
 
 ### インストールとセッション起動（M7）
 
@@ -362,5 +405,6 @@ WAYLAND_DISPLAY=tessera-0 quickshell -p /path/to/shell.qml
 | M7 | サーバーサイドカーソル（ロール 6・hotspot・フォールバック矢印）・`xdg_activation_v1`・セッションスクリプト／`install.sh`（完了） |
 | M8 | `ext_session_lock_v1` セッションロック（ロール 7・ロック面隔離・死亡時ロック維持）・`wl_data_device` ドラッグ＆ドロップ（ロール 8・action ネゴシエーション・`used` ソース拒否）・`CONTRIBUTING.md`（完了。実機 TTY ロック検証は残課題） |
 | M9 | `wp_presentation-time`（v2・`CLOCK_MONOTONIC`・`presented`/`discarded`）・HiDPI 原寸テクスチャ化（整数 `buffer_scale`）と `wp_fractional_scale_v1`・`xdg-shell` の最大化／フルスクリーン状態と min/max サイズ double-buffer 制約（完了。実機リフレッシュ周期の厳密測定・複数モニターは残課題） |
+| M10 | `wp_viewporter`（v1・UV クロップ・全 5 種プロトコルエラー）・TOML `[display] scale` ライブリロードと分数スケール／`wl_output` 統合・`wp_presentation` の動的 `refresh_ns`・最小化と `Alt+F`／`Alt+X`／`Alt+Z`／`Alt+U`・インタラクティブリサイズ（完了。実機 TTY での 120Hz／HiDPI 検証・複数モニター・`xdg_toplevel.move` は残課題） |
 
 詳細は [`DESIGN.md`](./DESIGN.md) を参照してください。
